@@ -6,78 +6,124 @@ import UniformTypeIdentifiers
 
 @MainActor
 final class MenuStore: ObservableObject {
-    @Published var repositories: [RepositorySnapshot] = []
-    @Published var repositoryFailures: [RepositoryFailure] = []
+    @Published private(set) var repositories: [RepositoryEntry] = []
+    @Published private(set) var expandedRepositoryIDs: Set<String> = []
+    @Published private(set) var isAddingRepository = false
     @Published var errorMessage: String?
     @Published var openApplications: [OpenApplication] = []
     @Published private(set) var releasingPaths: Set<String> = []
 
     private let manager = TreepoolManager()
+    private let defaults: UserDefaults
     private let defaultsKey = "favoriteRepositories"
     private let openApplicationsDefaultsKey = "openWithApplicationPaths"
     private let defaultApplicationBundleIdentifier = "com.apple.finder"
-    private var refreshGeneration = 0
-    private var refreshTask: Task<Void, Never>?
-    private var stickyErrorMessage: String?
+    private var pendingRefreshPaths: Set<String> = []
+    private var refreshingPath: String?
+    private var priorityRefreshPath: String?
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         loadOpenApplications()
+        repositories = favoritePaths.map { RepositoryEntry(path: $0) }
         refresh()
     }
 
     func refresh() {
-        refreshTask?.cancel()
-        refreshGeneration += 1
-        let generation = refreshGeneration
-        let paths = favoritePaths
-        let manager = manager
+        pendingRefreshPaths.formUnion(repositories.map(\.path).filter { $0 != refreshingPath })
+        startNextRefresh()
+    }
 
-        refreshTask = Task.detached(priority: .userInitiated) { [weak self] in
-            var snapshots: [RepositorySnapshot] = []
-            var failures: [RepositoryFailure] = []
-            for path in paths {
-                guard !Task.isCancelled else { return }
-                do {
-                    let context = try manager.context(at: URL(fileURLWithPath: path))
-                    snapshots.append(RepositorySnapshot(
-                        id: context.mainRoot.path,
-                        context: context,
-                        worktrees: try manager.list(in: context)
-                    ))
-                } catch {
-                    failures.append(.init(path: path, message: String(describing: error)))
-                }
-            }
-            await self?.applyRefresh(
-                snapshots: snapshots,
-                failures: failures,
-                generation: generation
-            )
+    func refreshRepository(_ path: String) {
+        enqueueRefresh(path, afterCurrent: false)
+    }
+
+    func toggleRepository(_ path: String) {
+        if expandedRepositoryIDs.remove(path) == nil {
+            expandedRepositoryIDs.insert(path)
+            refreshRepository(path)
         }
     }
 
+    private func enqueueRefresh(_ path: String, afterCurrent: Bool) {
+        guard repositories.contains(where: { $0.path == path }), afterCurrent || refreshingPath != path else { return }
+        pendingRefreshPaths.insert(path)
+        priorityRefreshPath = path
+        startNextRefresh()
+    }
+
+    private func startNextRefresh() {
+        guard refreshingPath == nil else { return }
+        let queued = repositories.map(\.path).filter { pendingRefreshPaths.contains($0) }
+        let priority = priorityRefreshPath.flatMap { pendingRefreshPaths.contains($0) ? $0 : nil }
+        guard let path = priority ?? queued.first(where: expandedRepositoryIDs.contains) ?? queued.first else { return }
+        pendingRefreshPaths.remove(path)
+        if priorityRefreshPath == path { priorityRefreshPath = nil }
+        refreshingPath = path
+        let manager = manager
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let result = Result {
+                let context = try manager.context(at: URL(fileURLWithPath: path))
+                return RepositorySnapshot(
+                    path: path,
+                    context: context,
+                    worktrees: try manager.list(in: context)
+                )
+            }
+            await self?.finishRefresh(path, result: result)
+        }
+    }
+
+    private func finishRefresh(_ path: String, result: Result<RepositorySnapshot, any Error>) {
+        if !pendingRefreshPaths.contains(path), let index = repositories.firstIndex(where: { $0.path == path }) {
+            var repository = repositories[index]
+            switch result {
+            case .success(let snapshot):
+                repository.snapshot = snapshot
+                repository.refreshError = nil
+            case .failure(let error):
+                repository.refreshError = String(describing: error)
+            }
+            repositories[index] = repository
+        }
+        refreshingPath = nil
+        startNextRefresh()
+    }
+
     func addRepository() {
+        guard !isAddingRepository else { return }
         let panel = NSOpenPanel()
         panel.title = "Choose a repository configured with Treepool"
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            addFavorite(try manager.context(at: url))
-        } catch TreepoolError.missingConfig {
-            errorMessage = "This repository is not configured. Run 'twt init' in the repository, then add it again."
-        } catch {
-            errorMessage = String(describing: error)
+        isAddingRepository = true
+        let manager = manager
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try manager.context(at: url) }
+            }.value
+            guard let self else { return }
+            self.isAddingRepository = false
+            switch result {
+            case .success(let context):
+                self.addFavorite(context.mainRoot.path)
+            case .failure(TreepoolError.missingConfig):
+                self.errorMessage = "This repository is not configured. Run 'twt init' in the repository, then add it again."
+            case .failure(let error):
+                self.errorMessage = String(describing: error)
+            }
         }
     }
 
-    func remove(_ repository: RepositorySnapshot) {
-        saveFavorites(favoritePaths.filter { $0 != repository.context.mainRoot.path })
-    }
-
-    func removeFailure(_ failure: RepositoryFailure) {
-        saveFavorites(favoritePaths.filter { $0 != failure.path })
+    func removeRepository(_ path: String) {
+        repositories.removeAll { $0.path == path }
+        expandedRepositoryIDs.remove(path)
+        pendingRefreshPaths.remove(path)
+        if priorityRefreshPath == path { priorityRefreshPath = nil }
+        saveFavorites()
     }
 
     func copyPath(_ path: String) {
@@ -107,12 +153,13 @@ final class MenuStore: ObservableObject {
                 }.value
                 guard let self, self.canRelease(current), let branch = current.branch, window.isVisible else {
                     completion()
-                    self?.refresh()
+                    self?.refreshRepository(repository.path)
                     return
                 }
                 self.presentReleaseConfirmation(current, branch: branch, in: repository, window: window, completion: completion)
             } catch {
                 self?.errorMessage = String(describing: error)
+                self?.refreshRepository(repository.path)
                 completion()
             }
         }
@@ -188,27 +235,16 @@ final class MenuStore: ObservableObject {
         }
     }
 
-    private func applyRefresh(
-        snapshots: [RepositorySnapshot],
-        failures: [RepositoryFailure],
-        generation: Int
-    ) {
-        guard generation == refreshGeneration else { return }
-        repositories = snapshots
-        repositoryFailures = failures
-        errorMessage = stickyErrorMessage
-        stickyErrorMessage = nil
+    private func addFavorite(_ path: String) {
+        if !repositories.contains(where: { $0.path == path }) {
+            repositories.append(RepositoryEntry(path: path))
+            saveFavorites()
+        }
+        enqueueRefresh(path, afterCurrent: true)
     }
 
-    private func addFavorite(_ context: RepositoryContext) {
-        var paths = favoritePaths
-        if !paths.contains(context.mainRoot.path) { paths.append(context.mainRoot.path) }
-        saveFavorites(paths)
-    }
-
-    private func saveFavorites(_ paths: [String]) {
-        UserDefaults.standard.set(paths, forKey: defaultsKey)
-        refresh()
+    private func saveFavorites() {
+        defaults.set(repositories.map(\.path), forKey: defaultsKey)
     }
 
     private func release(_ slot: WorktreeInfo, branch: String, in repository: RepositorySnapshot, force: Bool) {
@@ -217,22 +253,31 @@ final class MenuStore: ObservableObject {
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let context = try manager.context(at: repository.context.mainRoot)
-                _ = try manager.release(atPath: slot.path, expectingBranch: branch, in: context, force: force)
-                await self?.finishRelease(path: slot.path, message: nil)
+                let released = try manager.release(atPath: slot.path, expectingBranch: branch, in: context, force: force)
+                await self?.finishRelease(path: slot.path, in: repository, released: released, message: nil)
             } catch {
-                await self?.finishRelease(path: slot.path, message: String(describing: error))
+                await self?.finishRelease(path: slot.path, in: repository, released: nil, message: String(describing: error))
             }
         }
     }
 
-    private func finishRelease(path: String, message: String?) {
+    private func finishRelease(path: String, in repository: RepositorySnapshot, released: WorktreeInfo?, message: String?) {
         releasingPaths.remove(path)
-        stickyErrorMessage = message
-        refresh()
+        if let message { errorMessage = message }
+        let repositoryPath = repository.path
+        if let released, let index = repositories.firstIndex(where: { $0.path == repositoryPath }),
+           let snapshot = repositories[index].snapshot {
+            repositories[index].snapshot = RepositorySnapshot(
+                path: repositoryPath,
+                context: snapshot.context,
+                worktrees: snapshot.worktrees.map { $0.path == released.path ? released : $0 }
+            )
+        }
+        enqueueRefresh(repositoryPath, afterCurrent: true)
     }
 
     private func loadOpenApplications() {
-        if let paths = UserDefaults.standard.stringArray(forKey: openApplicationsDefaultsKey) {
+        if let paths = defaults.stringArray(forKey: openApplicationsDefaultsKey) {
             openApplications = applications(at: paths.map(URL.init(fileURLWithPath:)))
             return
         }
@@ -244,7 +289,7 @@ final class MenuStore: ObservableObject {
 
     private func saveOpenApplications(_ urls: [URL]) {
         let applications = applications(at: urls)
-        UserDefaults.standard.set(applications.map(\.url.path), forKey: openApplicationsDefaultsKey)
+        defaults.set(applications.map(\.url.path), forKey: openApplicationsDefaultsKey)
         openApplications = applications
     }
 
@@ -256,7 +301,7 @@ final class MenuStore: ObservableObject {
     }
 
     private var favoritePaths: [String] {
-        UserDefaults.standard.stringArray(forKey: defaultsKey) ?? []
+        defaults.stringArray(forKey: defaultsKey) ?? []
     }
 }
 #endif
