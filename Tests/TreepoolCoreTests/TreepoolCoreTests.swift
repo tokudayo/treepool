@@ -30,6 +30,18 @@ struct TreepoolCoreTests {
     }
 
     @Test
+    func releaseDoesNotScanThePrimaryCheckout() throws {
+        let fixture = try Fixture(); defer { fixture.cleanup() }
+        let context = try fixture.manager.initialize(at: fixture.repository, slotCount: 1)
+        let active = try fixture.manager.createBranch("feature/isolated", from: "main", in: context)
+        try Data("unreadable index".utf8).write(to: context.commonGitDirectory.appendingPathComponent("index"))
+
+        #expect(throws: TreepoolError.self) { try fixture.manager.list(in: context) }
+        #expect(try fixture.manager.worktree(atPath: active.path, in: context).clean)
+        #expect(try fixture.manager.release("feature/isolated", in: context).detached)
+    }
+
+    @Test
     func startCreatesResumesAndSwitchesWithoutCallerBranchLookup() throws {
         let fixture = try Fixture(); defer { fixture.cleanup() }
         let context = try fixture.manager.initialize(at: fixture.repository, slotCount: 1)

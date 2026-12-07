@@ -98,9 +98,9 @@ final class MenuStore: ObservableObject {
         Task { [weak self] in
             do {
                 let current = try await Task.detached(priority: .userInitiated) {
-                    try manager.list(in: repository.context).first(where: { $0.path == slot.path })
+                    try manager.worktree(atPath: slot.path, in: repository.context)
                 }.value
-                guard let self, let current, self.canRelease(current), window.isVisible else {
+                guard let self, self.canRelease(current), window.isVisible else {
                     completion()
                     self?.refresh()
                     return

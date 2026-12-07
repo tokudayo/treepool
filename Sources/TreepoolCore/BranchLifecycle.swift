@@ -120,26 +120,40 @@ extension TreepoolManager {
     ) throws -> WorktreeInfo {
         let lock = try acquireLock(context)
         defer { _ = lock }
-        let slot = try resolve(query, from: try list(in: context).filter(\.isPoolSlot))
-        guard !slot.detached else {
+        var state = try loadState(context)
+        let slots = try rawWorktrees(in: context).compactMap { raw -> (name: String, raw: RawWorktree)? in
+            guard let name = slotName(for: URL(fileURLWithPath: raw.path), context: context) else {
+                return nil
+            }
+            return (name, raw)
+        }.sorted {
+            (state.slots[$0.name]?.lastUsed ?? .distantPast) > (state.slots[$1.name]?.lastUsed ?? .distantPast)
+        }
+        let slot = try resolve(query, from: slots) { ($0.name, $0.raw.branch, $0.raw.path) }
+        guard !slot.raw.detached else {
             throw TreepoolError.unsafe("\(slot.name) is already idle.")
         }
-        let slotURL = URL(fileURLWithPath: slot.path)
-        try runHooks(context.config.hooks.preRelease, name: "preRelease", at: slotURL)
-        if force, try !gitStatusClean(at: slotURL) {
-            try discardUnstagedChanges(at: slotURL, slotName: slot.name)
+        let slotURL = URL(fileURLWithPath: slot.raw.path)
+        guard fileManager.fileExists(atPath: slotURL.path) else {
+            throw TreepoolError.unsafe("\(slot.name) is missing from disk.")
         }
-        let afterHooks = try info(forPath: slot.path, context: context, state: loadState(context))
-        guard afterHooks.clean else {
+        try runHooks(context.config.hooks.preRelease, name: "preRelease", at: slotURL)
+        let afterHooks = try info(forPath: slot.raw.path, context: context, state: state)
+        var clean = afterHooks.clean
+        if force, afterHooks.exists, !clean {
+            try discardUnstagedChanges(at: slotURL, slotName: slot.name)
+            clean = try gitStatusClean(at: slotURL)
+        }
+        guard clean else {
             throw TreepoolError.unsafe(
                 "Refusing to release \(slot.name): the worktree has uncommitted changes."
             )
         }
         try git(["switch", "--detach"], at: slotURL)
-        var state = try loadState(context)
+        state = try loadState(context)
         state.slots[slot.name, default: SlotState()].lastUsed = Date()
         try saveState(state, context)
-        return try info(forPath: slot.path, context: context, state: state)
+        return try info(forPath: slot.raw.path, context: context, state: state)
     }
 
     /// Releases the managed pool slot containing `directory`.
