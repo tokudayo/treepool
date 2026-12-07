@@ -51,17 +51,21 @@ public enum ProcessRunner {
         let stdoutURL = temporary.appendingPathExtension("stdout")
         let stderrURL = temporary.appendingPathExtension("stderr")
         let attributes: [FileAttributeKey: Any] = [.posixPermissions: 0o600]
-        FileManager.default.createFile(atPath: stdoutURL.path, contents: nil, attributes: attributes)
-        FileManager.default.createFile(atPath: stderrURL.path, contents: nil, attributes: attributes)
+        guard FileManager.default.createFile(atPath: stdoutURL.path, contents: nil, attributes: attributes) else {
+            throw TreepoolError.git("\(executable): could not create stdout capture file")
+        }
+        defer { try? FileManager.default.removeItem(at: stdoutURL) }
+        guard FileManager.default.createFile(atPath: stderrURL.path, contents: nil, attributes: attributes) else {
+            throw TreepoolError.git("\(executable): could not create stderr capture file")
+        }
+        defer { try? FileManager.default.removeItem(at: stderrURL) }
         guard let stdout = FileHandle(forWritingAtPath: stdoutURL.path),
               let stderr = FileHandle(forWritingAtPath: stderrURL.path) else {
-            throw TreepoolError.git("could not create process output files")
+            throw TreepoolError.git("\(executable): could not open output capture files")
         }
         defer {
             try? stdout.close()
             try? stderr.close()
-            try? FileManager.default.removeItem(at: stdoutURL)
-            try? FileManager.default.removeItem(at: stderrURL)
         }
         process.standardOutput = stdout
         process.standardError = stderr
@@ -73,16 +77,25 @@ public enum ProcessRunner {
         exited.wait()
         try? stdout.close()
         try? stderr.close()
-        let output = String(decoding: (try? Data(contentsOf: stdoutURL)) ?? Data(), as: UTF8.self)
-        let error = String(decoding: (try? Data(contentsOf: stderrURL)) ?? Data(), as: UTF8.self)
+        let output = try readOutput(at: stdoutURL, executable: executable)
+        let error = try readOutput(at: stderrURL, executable: executable)
         let result = CommandResult(
-            stdout: output.trimmingCharacters(in: .whitespacesAndNewlines),
-            stderr: error.trimmingCharacters(in: .whitespacesAndNewlines),
+            stdout: output,
+            stderr: error,
             status: process.terminationStatus
         )
         if !allowFailure && result.status != 0 {
             throw TreepoolError.git(result.stderr.isEmpty ? result.stdout : result.stderr)
         }
         return result
+    }
+
+    private static func readOutput(at url: URL, executable: String) throws -> String {
+        do {
+            return String(decoding: try Data(contentsOf: url), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        } catch {
+            throw TreepoolError.git("\(executable): could not read \(url.pathExtension) capture: \(error.localizedDescription)")
+        }
     }
 }

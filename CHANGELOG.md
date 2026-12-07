@@ -19,6 +19,7 @@ All notable changes to Treepool are documented here.
 
 - Refuse menu-bar release if the slot no longer holds the confirmed branch, and show release progress while preventing duplicate requests for the same slot.
 - Keep the menu responsive when adding a repository and show the last known worktree statuses with a retry action if a refresh fails.
+- Report Git output capture failures so a failed status read cannot mark a worktree clean.
 
 ### Documentation
 
