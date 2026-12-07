@@ -42,6 +42,33 @@ struct TreepoolCoreTests {
     }
 
     @Test
+    func confirmedForceReleaseRefusesReassignedSlotBeforeHooksOrDiscard() throws {
+        let fixture = try Fixture(); defer { fixture.cleanup() }
+        let initial = try fixture.manager.initialize(at: fixture.repository, slotCount: 1)
+        let original = try fixture.manager.createBranch("feature/original", from: "main", in: initial)
+        _ = try fixture.manager.release(original.path, in: initial)
+        let replacement = try fixture.manager.createBranch("feature/replacement", from: "main", in: initial)
+        #expect(replacement.path == original.path)
+
+        var config = initial.config
+        config.hooks.preRelease = ["touch ../release-hook-ran"]
+        let context = RepositoryContext(mainRoot: initial.mainRoot, commonGitDirectory: initial.commonGitDirectory, config: config)
+        let slot = URL(fileURLWithPath: replacement.path)
+        let tracked = slot.appendingPathComponent("README.md")
+        try Data("replacement edits".utf8).write(to: tracked)
+
+        #expect(throws: TreepoolError.self) {
+            try fixture.manager.release(atPath: original.path, expectingBranch: "feature/original", in: context, force: true)
+        }
+        #expect(try String(contentsOf: tracked, encoding: .utf8) == "replacement edits")
+        #expect(try fixture.manager.worktree(atPath: replacement.path, in: context).branch == "feature/replacement")
+        #expect(!FileManager.default.fileExists(atPath: slot.deletingLastPathComponent().appendingPathComponent("release-hook-ran").path))
+
+        let released = try fixture.manager.release(atPath: replacement.path, expectingBranch: "feature/replacement", in: context, force: true)
+        #expect(released.detached && released.clean)
+    }
+
+    @Test
     func startCreatesResumesAndSwitchesWithoutCallerBranchLookup() throws {
         let fixture = try Fixture(); defer { fixture.cleanup() }
         let context = try fixture.manager.initialize(at: fixture.repository, slotCount: 1)

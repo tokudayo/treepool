@@ -118,42 +118,75 @@ extension TreepoolManager {
         in context: RepositoryContext,
         force: Bool = false
     ) throws -> WorktreeInfo {
+        try release(in: context, force: force) { state in
+            let slots = try rawWorktrees(in: context).compactMap { raw -> (name: String, raw: RawWorktree)? in
+                guard let name = slotName(for: URL(fileURLWithPath: raw.path), context: context) else {
+                    return nil
+                }
+                return (name, raw)
+            }.sorted {
+                (state.slots[$0.name]?.lastUsed ?? .distantPast) > (state.slots[$1.name]?.lastUsed ?? .distantPast)
+            }
+            return try resolve(query, from: slots) { ($0.name, $0.raw.branch, $0.raw.path) }.raw
+        }
+    }
+
+    /// Releases the exact slot only if it still holds the branch presented for confirmation.
+    public func release(
+        atPath path: String,
+        expectingBranch branch: String,
+        in context: RepositoryContext,
+        force: Bool = false
+    ) throws -> WorktreeInfo {
+        try release(in: context, force: force, expectingBranch: branch) { _ in
+            try rawWorktree(atPath: path, in: context)
+        }
+    }
+
+    private func release(
+        in context: RepositoryContext,
+        force: Bool,
+        expectingBranch expectedBranch: String? = nil,
+        select: (RuntimeState) throws -> RawWorktree
+    ) throws -> WorktreeInfo {
         let lock = try acquireLock(context)
         defer { _ = lock }
         var state = try loadState(context)
-        let slots = try rawWorktrees(in: context).compactMap { raw -> (name: String, raw: RawWorktree)? in
-            guard let name = slotName(for: URL(fileURLWithPath: raw.path), context: context) else {
-                return nil
+        let slot = try select(state)
+        let slotURL = URL(fileURLWithPath: slot.path)
+        guard let name = slotName(for: slotURL, context: context) else {
+            throw TreepoolError.unsafe("\(slot.path) is not a managed pool slot.")
+        }
+        func verifyBranch(_ actualBranch: String?) throws {
+            if let expectedBranch, actualBranch != expectedBranch {
+                throw TreepoolError.unsafe("\(name) no longer holds '\(expectedBranch)'. Review the slot before releasing it.")
             }
-            return (name, raw)
-        }.sorted {
-            (state.slots[$0.name]?.lastUsed ?? .distantPast) > (state.slots[$1.name]?.lastUsed ?? .distantPast)
         }
-        let slot = try resolve(query, from: slots) { ($0.name, $0.raw.branch, $0.raw.path) }
-        guard !slot.raw.detached else {
-            throw TreepoolError.unsafe("\(slot.name) is already idle.")
+        try verifyBranch(slot.branch)
+        guard !slot.detached else {
+            throw TreepoolError.unsafe("\(name) is already idle.")
         }
-        let slotURL = URL(fileURLWithPath: slot.raw.path)
         guard fileManager.fileExists(atPath: slotURL.path) else {
-            throw TreepoolError.unsafe("\(slot.name) is missing from disk.")
+            throw TreepoolError.unsafe("\(name) is missing from disk.")
         }
         try runHooks(context.config.hooks.preRelease, name: "preRelease", at: slotURL)
-        let afterHooks = try info(forPath: slot.raw.path, context: context, state: state)
+        let afterHooks = try info(forPath: slot.path, context: context, state: state)
+        try verifyBranch(afterHooks.branch)
         var clean = afterHooks.clean
         if force, afterHooks.exists, !clean {
-            try discardUnstagedChanges(at: slotURL, slotName: slot.name)
+            try discardUnstagedChanges(at: slotURL, slotName: name)
             clean = try gitStatusClean(at: slotURL)
         }
         guard clean else {
             throw TreepoolError.unsafe(
-                "Refusing to release \(slot.name): the worktree has uncommitted changes."
+                "Refusing to release \(name): the worktree has uncommitted changes."
             )
         }
         try git(["switch", "--detach"], at: slotURL)
         state = try loadState(context)
-        state.slots[slot.name, default: SlotState()].lastUsed = Date()
+        state.slots[name, default: SlotState()].lastUsed = Date()
         try saveState(state, context)
-        return try info(forPath: slot.raw.path, context: context, state: state)
+        return try info(forPath: slot.path, context: context, state: state)
     }
 
     /// Releases the managed pool slot containing `directory`.

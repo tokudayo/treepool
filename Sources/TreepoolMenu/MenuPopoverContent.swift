@@ -158,7 +158,7 @@ struct MenuPopoverContent: View {
             .buttonStyle(.plain)
             .help("Reveal in Finder")
 
-            Text(statusLabel(for: slot))
+            Text(store.releasingPaths.contains(slot.path) ? "Releasing…" : statusLabel(for: slot))
                 .font(.caption2.weight(.medium))
                 .foregroundStyle(statusColor(for: slot))
                 .padding(.horizontal, 7)
@@ -195,6 +195,7 @@ struct MenuPopoverContent: View {
                 Button("Release Slot…", role: .destructive) {
                     requestRelease(slot, repository)
                 }
+                .disabled(store.releasingPaths.contains(slot.path))
             }
         } label: {
             Image(systemName: "ellipsis")

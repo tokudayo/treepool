@@ -121,13 +121,18 @@ extension TreepoolManager {
         context: RepositoryContext,
         state: RuntimeState
     ) throws -> WorktreeInfo {
+        let raw = try rawWorktree(atPath: path, in: context)
+        return try makeInfo(raw: raw, context: context, state: state)
+    }
+
+    func rawWorktree(atPath path: String, in context: RepositoryContext) throws -> RawWorktree {
         let expected = URL(fileURLWithPath: path).standardizedFileURL.path
         guard let raw = try rawWorktrees(in: context).first(where: {
             URL(fileURLWithPath: $0.path).standardizedFileURL.path == expected
         }) else {
             throw TreepoolError.noMatch(path)
         }
-        return try makeInfo(raw: raw, context: context, state: state)
+        return raw
     }
 
     func selectIdleSlot(

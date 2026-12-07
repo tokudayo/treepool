@@ -10,6 +10,7 @@ final class MenuStore: ObservableObject {
     @Published var repositoryFailures: [RepositoryFailure] = []
     @Published var errorMessage: String?
     @Published var openApplications: [OpenApplication] = []
+    @Published private(set) var releasingPaths: Set<String> = []
 
     private let manager = TreepoolManager()
     private let defaultsKey = "favoriteRepositories"
@@ -94,18 +95,22 @@ final class MenuStore: ObservableObject {
         window: NSWindow,
         completion: @escaping @MainActor () -> Void
     ) {
+        guard !releasingPaths.contains(slot.path) else {
+            completion()
+            return
+        }
         let manager = manager
         Task { [weak self] in
             do {
                 let current = try await Task.detached(priority: .userInitiated) {
                     try manager.worktree(atPath: slot.path, in: repository.context)
                 }.value
-                guard let self, self.canRelease(current), window.isVisible else {
+                guard let self, self.canRelease(current), let branch = current.branch, window.isVisible else {
                     completion()
                     self?.refresh()
                     return
                 }
-                self.presentReleaseConfirmation(current, in: repository, window: window, completion: completion)
+                self.presentReleaseConfirmation(current, branch: branch, in: repository, window: window, completion: completion)
             } catch {
                 self?.errorMessage = String(describing: error)
                 completion()
@@ -115,6 +120,7 @@ final class MenuStore: ObservableObject {
 
     private func presentReleaseConfirmation(
         _ current: WorktreeInfo,
+        branch: String,
         in repository: RepositorySnapshot,
         window: NSWindow,
         completion: @escaping @MainActor () -> Void
@@ -122,11 +128,9 @@ final class MenuStore: ObservableObject {
         let alert = NSAlert()
         alert.messageText = current.clean ? "Release \(current.name)?" : "Force release \(current.name)?"
         alert.informativeText = if !current.clean {
-            "This slot has uncommitted changes. Force Release permanently discards unstaged changes to tracked files and returns the slot to the pool. Staged changes and untracked files block release and are kept. The branch and its commits are kept."
-        } else if let branch = current.branch {
-            "The slot detaches from '\(branch)' and returns to the pool. The branch and its commits are kept."
+            "'\(branch)' has uncommitted changes. Force Release permanently discards unstaged changes to tracked files and returns the slot to the pool. Staged changes and untracked files block release and are kept. The branch and its commits are kept."
         } else {
-            "The slot detaches and returns to the pool. Branches and commits are kept."
+            "The slot detaches from '\(branch)' and returns to the pool. The branch and its commits are kept."
         }
         alert.alertStyle = .warning
         if current.clean {
@@ -139,7 +143,7 @@ final class MenuStore: ObservableObject {
         alert.beginSheetModal(for: window) { [weak self] response in
             completion()
             guard response == (current.clean ? .alertFirstButtonReturn : .alertSecondButtonReturn) else { return }
-            self?.release(current, in: repository, force: !current.clean)
+            self?.release(current, branch: branch, in: repository, force: !current.clean)
         }
     }
 
@@ -207,19 +211,22 @@ final class MenuStore: ObservableObject {
         refresh()
     }
 
-    private func release(_ slot: WorktreeInfo, in repository: RepositorySnapshot, force: Bool) {
+    private func release(_ slot: WorktreeInfo, branch: String, in repository: RepositorySnapshot, force: Bool) {
+        guard releasingPaths.insert(slot.path).inserted else { return }
         let manager = manager
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                _ = try manager.release(slot.path, in: repository.context, force: force)
-                await self?.finishRelease(message: nil)
+                let context = try manager.context(at: repository.context.mainRoot)
+                _ = try manager.release(atPath: slot.path, expectingBranch: branch, in: context, force: force)
+                await self?.finishRelease(path: slot.path, message: nil)
             } catch {
-                await self?.finishRelease(message: String(describing: error))
+                await self?.finishRelease(path: slot.path, message: String(describing: error))
             }
         }
     }
 
-    private func finishRelease(message: String?) {
+    private func finishRelease(path: String, message: String?) {
+        releasingPaths.remove(path)
         stickyErrorMessage = message
         refresh()
     }

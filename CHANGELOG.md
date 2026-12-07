@@ -14,6 +14,10 @@ All notable changes to Treepool are documented here.
 - Present the DMG as a drag-to-install Finder window with large Treepool and Applications icons and a directional arrow, without a separate installation text file.
 - Inspect only the selected worktree's Git status when confirming or releasing a slot, so other worktrees do not delay or block the action.
 
+### Fixed
+
+- Refuse menu-bar release if the slot no longer holds the confirmed branch, and show release progress while preventing duplicate requests for the same slot.
+
 ### Documentation
 
 - Document DMG installation and the macOS Privacy & Security first-launch exception for the app.

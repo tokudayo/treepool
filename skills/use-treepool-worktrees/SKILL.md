@@ -84,6 +84,8 @@ latest release and refreshes shell completions. Use `twt upgrade --to X.Y.Z` for
 release. Repository configuration, worktrees, and installed agent guidance are preserved.
 
 The macOS menu-bar app is also distributed as an ad-hoc-signed DMG in GitHub Releases.
+Its release confirmation applies only to the branch shown. If the slot changes branches,
+review the new slot state before confirming again.
 Drag Treepool onto the Applications shortcut in the DMG window to install the app.
 The source installer also defaults to `/Applications`; `TREEPOOL_APP_DIR` overrides the app directory for source installation and uninstallation.
 Install the CLI separately; `twt upgrade` updates the CLI, not the app.
