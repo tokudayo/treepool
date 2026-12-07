@@ -4,6 +4,29 @@ All notable changes to Treepool are documented here.
 
 ## Unreleased
 
+## 0.2.3 - 2026-12-07
+
+### Added
+
+- Distribute the Apple Silicon macOS menu-bar app as an ad-hoc-signed DMG with an Applications shortcut, release checksums, and build provenance.
+
+### Changed
+
+- Default source app installation and CLI app uninstallation to `/Applications`, matching the DMG destination; `TREEPOOL_APP_DIR` remains available for custom locations.
+- Present the DMG as a drag-to-install Finder window with large Treepool and Applications icons and a directional arrow, without a separate installation text file.
+- Inspect only the selected worktree's Git status when confirming or releasing a slot, so other worktrees do not delay or block the action.
+- Combine overlapping menu refresh requests, prioritize expanded repositories, and show each repository as its refresh completes.
+
+### Fixed
+
+- Refuse menu-bar release if the slot no longer holds the confirmed branch, and show release progress while preventing duplicate requests for the same slot.
+- Keep the menu responsive when adding a repository and show the last known worktree statuses with a retry action if a refresh fails.
+- Report Git output capture failures so a failed status read cannot mark a worktree clean.
+
+### Documentation
+
+- Document DMG installation and the macOS Privacy & Security first-launch exception for the app.
+
 ## 0.2.2 - 2026-10-20
 
 ### Added

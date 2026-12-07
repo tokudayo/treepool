@@ -24,6 +24,10 @@ extension TreepoolManager {
         }
     }
 
+    public func worktree(atPath path: String, in context: RepositoryContext) throws -> WorktreeInfo {
+        try info(forPath: path, context: context, state: loadState(context))
+    }
+
     func gitMetadata(at directory: URL) throws -> GitMetadata {
         let inside = try ProcessRunner.run(
             "git", ["rev-parse", "--is-inside-work-tree"],
@@ -117,13 +121,18 @@ extension TreepoolManager {
         context: RepositoryContext,
         state: RuntimeState
     ) throws -> WorktreeInfo {
+        let raw = try rawWorktree(atPath: path, in: context)
+        return try makeInfo(raw: raw, context: context, state: state)
+    }
+
+    func rawWorktree(atPath path: String, in context: RepositoryContext) throws -> RawWorktree {
         let expected = URL(fileURLWithPath: path).standardizedFileURL.path
         guard let raw = try rawWorktrees(in: context).first(where: {
             URL(fileURLWithPath: $0.path).standardizedFileURL.path == expected
         }) else {
             throw TreepoolError.noMatch(path)
         }
-        return try makeInfo(raw: raw, context: context, state: state)
+        return raw
     }
 
     func selectIdleSlot(
@@ -234,24 +243,33 @@ extension TreepoolManager {
     }
 
     func resolve(_ query: String, from items: [WorktreeInfo]) throws -> WorktreeInfo {
+        try resolve(query, from: items) { ($0.name, $0.branch, $0.path) }
+    }
+
+    func resolve<Item>(
+        _ query: String,
+        from items: [Item],
+        identity: (Item) -> (name: String, branch: String?, path: String)
+    ) throws -> Item {
         let lowered = query.lowercased()
-        let exact = items.filter {
-            $0.name.lowercased() == lowered
-                || $0.branch?.lowercased() == lowered
-                || $0.path.lowercased() == lowered
+        let candidates = items.map { (item: $0, identity: identity($0)) }
+        let exact = candidates.filter {
+            $0.identity.name.lowercased() == lowered
+                || $0.identity.branch?.lowercased() == lowered
+                || $0.identity.path.lowercased() == lowered
         }
-        if exact.count == 1 { return exact[0] }
-        let matches = items.filter {
-            $0.name.lowercased().contains(lowered)
-                || ($0.branch?.lowercased().contains(lowered) ?? false)
-                || $0.path.lowercased().contains(lowered)
+        if exact.count == 1 { return exact[0].item }
+        let matches = candidates.filter {
+            $0.identity.name.lowercased().contains(lowered)
+                || ($0.identity.branch?.lowercased().contains(lowered) ?? false)
+                || $0.identity.path.lowercased().contains(lowered)
         }
         guard !matches.isEmpty else { throw TreepoolError.noMatch(query) }
         guard matches.count == 1 else {
             throw TreepoolError.ambiguous(query, matches.map {
-                "\($0.name) (\($0.branch ?? "detached"))"
+                "\($0.identity.name) (\($0.identity.branch ?? "detached"))"
             })
         }
-        return matches[0]
+        return matches[0].item
     }
 }

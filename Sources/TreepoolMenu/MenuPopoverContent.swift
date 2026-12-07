@@ -6,7 +6,6 @@ import TreepoolCore
 struct MenuPopoverContent: View {
     @ObservedObject var store: MenuStore
     let requestRelease: (WorktreeInfo, RepositorySnapshot) -> Void
-    @State private var expandedRepositoryIDs: Set<String> = []
     @State private var hoveredRepositoryID: String?
     @State private var isManagingOpenApplications = false
 
@@ -29,7 +28,7 @@ struct MenuPopoverContent: View {
 
     @ViewBuilder
     private var repositoryList: some View {
-        if store.repositories.isEmpty && store.repositoryFailures.isEmpty {
+        if store.repositories.isEmpty {
             ContentUnavailableView(
                 "No repositories yet",
                 systemImage: "folder.badge.plus",
@@ -40,7 +39,6 @@ struct MenuPopoverContent: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
                     ForEach(store.repositories, content: repositorySection)
-                    ForEach(store.repositoryFailures, content: failedRepositorySection)
                 }
                 .padding(14)
             }
@@ -51,61 +49,75 @@ struct MenuPopoverContent: View {
     private func errorBanner(_ error: String) -> some View {
         Group {
             Divider()
-            Label(error, systemImage: "exclamationmark.triangle.fill")
-                .font(.caption)
-                .foregroundStyle(.red)
-                .lineLimit(2)
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button("Dismiss", systemImage: "xmark") { store.errorMessage = nil }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
+            }
+            .padding(12)
         }
     }
 
-    private func failedRepositorySection(_ failure: RepositoryFailure) -> some View {
+    private func repositoryRefreshError(_ message: String, for repository: RepositoryEntry) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange)
             VStack(alignment: .leading, spacing: 2) {
-                Text(URL(fileURLWithPath: failure.path).lastPathComponent)
+                Text(repository.snapshot == nil ? "Refresh failed" : "Showing last known status")
                     .font(.subheadline.weight(.medium))
-                Text(failure.message)
+                Text(message)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
+                    .help(message)
             }
             Spacer()
-            Button("Remove") { store.removeFailure(failure) }
+            Button("Retry") { store.refreshRepository(repository.path) }
         }
         .padding(10)
         .background(.quaternary.opacity(0.7), in: .rect(cornerRadius: 8))
     }
 
-    private func repositorySection(_ repository: RepositorySnapshot) -> some View {
+    private func repositorySection(_ repository: RepositoryEntry) -> some View {
         VStack(alignment: .leading, spacing: 7) {
             repositoryHeader(repository)
-            if expandedRepositoryIDs.contains(repository.id) {
-                ForEach(repository.worktrees) { slot in
-                    worktreeRow(slot, in: repository)
+            if let message = repository.refreshError {
+                repositoryRefreshError(message, for: repository)
+            }
+            if store.expandedRepositoryIDs.contains(repository.id) {
+                if let snapshot = repository.snapshot {
+                    ForEach(snapshot.worktrees) { slot in
+                        worktreeRow(slot, in: snapshot)
+                    }
+                } else if repository.refreshError == nil {
+                    ProgressView("Loading worktrees…")
+                        .controlSize(.small)
+                        .padding(.horizontal, 10)
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func repositoryHeader(_ repository: RepositorySnapshot) -> some View {
+    private func repositoryHeader(_ repository: RepositoryEntry) -> some View {
         ZStack(alignment: .trailing) {
             Button {
-                toggle(repository)
+                store.toggleRepository(repository.id)
             } label: {
                 Color.clear.contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(expandedRepositoryIDs.contains(repository.id) ? "Hide worktrees" : "Show worktrees")
+            .help(store.expandedRepositoryIDs.contains(repository.id) ? "Hide worktrees" : "Show worktrees")
             .frame(maxWidth: .infinity, minHeight: 40)
             .contentShape(Rectangle())
 
             HStack(spacing: 8) {
                 Image(systemName: "folder.fill").foregroundStyle(.secondary)
-                Text(repository.context.mainRoot.lastPathComponent)
+                Text(URL(fileURLWithPath: repository.path).lastPathComponent)
                     .font(.subheadline.weight(.medium))
                     .lineLimit(1)
                 Spacer()
@@ -115,7 +127,7 @@ struct MenuPopoverContent: View {
             .allowsHitTesting(false)
 
             Menu {
-                Button("Remove Repository", role: .destructive) { store.remove(repository) }
+                Button("Remove Repository", role: .destructive) { store.removeRepository(repository.path) }
             } label: {
                 Image(systemName: "ellipsis")
                     .frame(width: 40, height: 40)
@@ -129,14 +141,6 @@ struct MenuPopoverContent: View {
         .contentShape(Rectangle())
         .background(repositoryHeaderBackground(repository), in: .rect(cornerRadius: 10))
         .onHover { hoveredRepositoryID = $0 ? repository.id : nil }
-    }
-
-    private func toggle(_ repository: RepositorySnapshot) {
-        if expandedRepositoryIDs.contains(repository.id) {
-            expandedRepositoryIDs.remove(repository.id)
-        } else {
-            expandedRepositoryIDs.insert(repository.id)
-        }
     }
 
     private func worktreeRow(_ slot: WorktreeInfo, in repository: RepositorySnapshot) -> some View {
@@ -158,7 +162,7 @@ struct MenuPopoverContent: View {
             .buttonStyle(.plain)
             .help("Reveal in Finder")
 
-            Text(statusLabel(for: slot))
+            Text(store.releasingPaths.contains(slot.path) ? "Releasing…" : statusLabel(for: slot))
                 .font(.caption2.weight(.medium))
                 .foregroundStyle(statusColor(for: slot))
                 .padding(.horizontal, 7)
@@ -195,6 +199,7 @@ struct MenuPopoverContent: View {
                 Button("Release Slot…", role: .destructive) {
                     requestRelease(slot, repository)
                 }
+                .disabled(store.releasingPaths.contains(slot.path))
             }
         } label: {
             Image(systemName: "ellipsis")
@@ -209,7 +214,7 @@ struct MenuPopoverContent: View {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 
-    private func repositoryHeaderBackground(_ repository: RepositorySnapshot) -> AnyShapeStyle {
+    private func repositoryHeaderBackground(_ repository: RepositoryEntry) -> AnyShapeStyle {
         hoveredRepositoryID == repository.id
             ? AnyShapeStyle(.tint.opacity(0.16))
             : AnyShapeStyle(Color.clear)
@@ -218,6 +223,7 @@ struct MenuPopoverContent: View {
     private var footer: some View {
         HStack {
             Button("Add Repository…") { store.addRepository() }
+                .disabled(store.isAddingRepository)
             Spacer()
             Button(action: store.refresh) { Image(systemName: "arrow.clockwise") }
                 .buttonStyle(.plain)

@@ -7,11 +7,11 @@ on:
 
 jobs:
   macos:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-      - name: Select Xcode 16.2
-        run: sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer
+      - name: Select Xcode 16.4
+        run: sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
       - name: Swift version
         run: swift --version
       - name: Build
@@ -22,6 +22,23 @@ jobs:
         run: |
           swift build --product twt
           scripts/smoke-test.sh .build/debug/twt
+
+      - run: swift build -c release --product TreepoolMenu
+      - run: scripts/package-dmg.sh .build/release/TreepoolMenu
+      - name: Verify packaged app
+        run: |
+          mount="$(mktemp -d)"
+          hdiutil attach dist/*.dmg -nobrowse -readonly -mountpoint "$mount"
+          trap 'hdiutil detach "$mount"; rmdir "$mount"' EXIT
+          test ! -e "$mount/Install.txt"
+          test -f "$mount/.DS_Store"
+          test -f "$mount/.background.png"
+          codesign --verify --strict "$mount/Treepool.app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$mount/Treepool.app/Contents/Info.plist")" = "$(cat VERSION)"
+          test "$(readlink "$mount/Applications")" = /Applications
+          test -f "$mount/Treepool.app/Contents/Resources/Treepool-symbol-on-dark.png"
+          test -f "$mount/Treepool.app/Contents/Resources/Treepool-symbol-on-light.png"
+          lipo "$mount/Treepool.app/Contents/MacOS/TreepoolMenu" -verify_arch arm64
 
   linux:
     runs-on: ubuntu-24.04

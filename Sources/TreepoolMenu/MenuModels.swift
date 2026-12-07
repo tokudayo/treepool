@@ -2,15 +2,16 @@
 import Foundation
 import TreepoolCore
 
-struct RepositorySnapshot: Identifiable, Sendable {
-    let id: String
+struct RepositorySnapshot: Sendable {
+    let path: String
     let context: RepositoryContext
     let worktrees: [WorktreeInfo]
 }
 
-struct RepositoryFailure: Identifiable, Sendable {
+struct RepositoryEntry: Identifiable {
     let path: String
-    let message: String
+    var snapshot: RepositorySnapshot?
+    var refreshError: String?
     var id: String { path }
 }
 

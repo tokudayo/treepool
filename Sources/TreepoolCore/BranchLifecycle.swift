@@ -118,26 +118,73 @@ extension TreepoolManager {
         in context: RepositoryContext,
         force: Bool = false
     ) throws -> WorktreeInfo {
+        try release(in: context, force: force) { state in
+            let slots = try rawWorktrees(in: context).compactMap { raw -> (name: String, raw: RawWorktree)? in
+                guard let name = slotName(for: URL(fileURLWithPath: raw.path), context: context) else {
+                    return nil
+                }
+                return (name, raw)
+            }.sorted {
+                (state.slots[$0.name]?.lastUsed ?? .distantPast) > (state.slots[$1.name]?.lastUsed ?? .distantPast)
+            }
+            return try resolve(query, from: slots) { ($0.name, $0.raw.branch, $0.raw.path) }.raw
+        }
+    }
+
+    /// Releases the exact slot only if it still holds the branch presented for confirmation.
+    public func release(
+        atPath path: String,
+        expectingBranch branch: String,
+        in context: RepositoryContext,
+        force: Bool = false
+    ) throws -> WorktreeInfo {
+        try release(in: context, force: force, expectingBranch: branch) { _ in
+            try rawWorktree(atPath: path, in: context)
+        }
+    }
+
+    private func release(
+        in context: RepositoryContext,
+        force: Bool,
+        expectingBranch expectedBranch: String? = nil,
+        select: (RuntimeState) throws -> RawWorktree
+    ) throws -> WorktreeInfo {
         let lock = try acquireLock(context)
         defer { _ = lock }
-        let slot = try resolve(query, from: try list(in: context).filter(\.isPoolSlot))
-        guard !slot.detached else {
-            throw TreepoolError.unsafe("\(slot.name) is already idle.")
-        }
+        var state = try loadState(context)
+        let slot = try select(state)
         let slotURL = URL(fileURLWithPath: slot.path)
-        try runHooks(context.config.hooks.preRelease, name: "preRelease", at: slotURL)
-        if force, try !gitStatusClean(at: slotURL) {
-            try discardUnstagedChanges(at: slotURL, slotName: slot.name)
+        guard let name = slotName(for: slotURL, context: context) else {
+            throw TreepoolError.unsafe("\(slot.path) is not a managed pool slot.")
         }
-        let afterHooks = try info(forPath: slot.path, context: context, state: loadState(context))
-        guard afterHooks.clean else {
+        func verifyBranch(_ actualBranch: String?) throws {
+            if let expectedBranch, actualBranch != expectedBranch {
+                throw TreepoolError.unsafe("\(name) no longer holds '\(expectedBranch)'. Review the slot before releasing it.")
+            }
+        }
+        try verifyBranch(slot.branch)
+        guard !slot.detached else {
+            throw TreepoolError.unsafe("\(name) is already idle.")
+        }
+        guard fileManager.fileExists(atPath: slotURL.path) else {
+            throw TreepoolError.unsafe("\(name) is missing from disk.")
+        }
+        try runHooks(context.config.hooks.preRelease, name: "preRelease", at: slotURL)
+        let afterHooks = try info(forPath: slot.path, context: context, state: state)
+        try verifyBranch(afterHooks.branch)
+        var clean = afterHooks.clean
+        if force, afterHooks.exists, !clean {
+            try discardUnstagedChanges(at: slotURL, slotName: name)
+            clean = try gitStatusClean(at: slotURL)
+        }
+        guard clean else {
             throw TreepoolError.unsafe(
-                "Refusing to release \(slot.name): the worktree has uncommitted changes."
+                "Refusing to release \(name): the worktree has uncommitted changes."
             )
         }
         try git(["switch", "--detach"], at: slotURL)
-        var state = try loadState(context)
-        state.slots[slot.name, default: SlotState()].lastUsed = Date()
+        state = try loadState(context)
+        state.slots[name, default: SlotState()].lastUsed = Date()
         try saveState(state, context)
         return try info(forPath: slot.path, context: context, state: state)
     }
