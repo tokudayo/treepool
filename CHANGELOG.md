@@ -4,6 +4,8 @@ All notable changes to Treepool are documented here.
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-23
+
 ### Changed
 
 - Speed up `twt start`, `twt new`, `twt switch`, `twt release`, and `twt list` by removing repeated Git calls, checking only the slots each command needs, and inspecting worktrees in parallel.
