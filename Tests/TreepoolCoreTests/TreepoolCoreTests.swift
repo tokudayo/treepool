@@ -33,39 +33,184 @@ struct TreepoolCoreTests {
     func releaseDoesNotScanThePrimaryCheckout() throws {
         let fixture = try Fixture(); defer { fixture.cleanup() }
         let context = try fixture.manager.initialize(at: fixture.repository, slotCount: 1)
-        let active = try fixture.manager.createBranch("feature/isolated", from: "main", in: context)
+        _ = try fixture.manager.createBranch("feature/isolated", from: "main", in: context)
         try Data("unreadable index".utf8).write(to: context.commonGitDirectory.appendingPathComponent("index"))
 
         #expect(throws: TreepoolError.self) { try fixture.manager.list(in: context) }
-        #expect(try fixture.manager.worktree(atPath: active.path, in: context).clean)
         #expect(try fixture.manager.release("feature/isolated", in: context).detached)
     }
 
     @Test
-    func confirmedForceReleaseRefusesReassignedSlotBeforeHooksOrDiscard() throws {
+    func resumeIgnoresUnreadableUnrelatedWorktrees() throws {
         let fixture = try Fixture(); defer { fixture.cleanup() }
-        let initial = try fixture.manager.initialize(at: fixture.repository, slotCount: 1)
-        let original = try fixture.manager.createBranch("feature/original", from: "main", in: initial)
-        _ = try fixture.manager.release(original.path, in: initial)
-        let replacement = try fixture.manager.createBranch("feature/replacement", from: "main", in: initial)
-        #expect(replacement.path == original.path)
+        let context = try fixture.manager.initialize(at: fixture.repository, slotCount: 1)
+        _ = try fixture.manager.createBranch("feature/resume", from: "main", in: context)
+        try Data("unreadable index".utf8).write(to: context.commonGitDirectory.appendingPathComponent("index"))
 
-        var config = initial.config
-        config.hooks.preRelease = ["touch ../release-hook-ran"]
-        let context = RepositoryContext(mainRoot: initial.mainRoot, commonGitDirectory: initial.commonGitDirectory, config: config)
-        let slot = URL(fileURLWithPath: replacement.path)
-        let tracked = slot.appendingPathComponent("README.md")
-        try Data("replacement edits".utf8).write(to: tracked)
+        #expect(throws: TreepoolError.self) { try fixture.manager.list(in: context) }
+        #expect(try fixture.manager.startBranch("feature/resume", in: context).action == .resumed)
+    }
+
+    @Test
+    func slotsWithUnfinishedOperationsAreNeitherAssignedNorReleased() throws {
+        let fixture = try Fixture(); defer { fixture.cleanup() }
+        try fixture.commitFile("README.md", contents: "second\n", message: "second")
+        let context = try fixture.manager.initialize(at: fixture.repository, slotCount: 1)
+        let active = try fixture.manager.createBranch("feature/bisect", from: "main", in: context)
+        let slot = URL(fileURLWithPath: active.path)
+        #expect(try fixture.run("git", ["bisect", "start"], at: slot).status == 0)
+        #expect(try fixture.run("git", ["checkout", "--detach"], at: slot).status == 0)
+
+        let listed = try #require(try fixture.manager.list(in: context).first(where: \.isPoolSlot))
+        #expect(listed.detached && listed.clean && listed.busy)
+        #expect(throws: TreepoolError.self) { try fixture.manager.startBranch("feature/next", from: "main", in: context) }
+        #expect(throws: TreepoolError.self) {
+            try fixture.manager.startBranch("feature/next", from: "main", in: context, slot: active.name)
+        }
+        #expect(try fixture.run("git", ["rev-parse", "--verify", "refs/heads/feature/next"], at: slot).status != 0)
+    }
+
+    @Test
+    func forceReleaseKeepsChangesWhenAnOperationIsUnfinished() throws {
+        let fixture = try Fixture(); defer { fixture.cleanup() }
+        let context = try fixture.manager.initialize(at: fixture.repository, slotCount: 1)
+        let active = try fixture.manager.createBranch("feature/bisect", from: "main", in: context)
+        let slot = URL(fileURLWithPath: active.path)
+        #expect(try fixture.run("git", ["bisect", "start"], at: slot).status == 0)
+        let readme = slot.appendingPathComponent("README.md")
+        try Data("keep\n".utf8).write(to: readme)
+
+        #expect(throws: TreepoolError.self) { try fixture.manager.release(active.name, in: context, force: true) }
+        #expect(try String(contentsOf: readme, encoding: .utf8) == "keep\n")
+    }
+
+    @Test
+    func slowSetupReservesOnlyItsOwnSlot() throws {
+        let fixture = try Fixture(); defer { fixture.cleanup() }
+        _ = try fixture.manager.initialize(at: fixture.repository, slotCount: 2)
+        try fixture.writeConfig(.init(
+            baseBranch: "main",
+            pool: .init(size: 2, root: "../sample.worktrees"),
+            hooks: .init(postAssign: ["""
+                if [ "$(git branch --show-current)" = feature/slow ]; then
+                  touch ../running; i=0
+                  while [ ! -e ../finish ] && [ "$i" -lt 500 ]; do sleep 0.02; i=$((i + 1)); done
+                fi
+                """])
+        ))
+        let context = try fixture.manager.context(at: fixture.repository)
+        let pool = fixture.temporaryDirectory.appendingPathComponent("sample.worktrees")
+        let manager = fixture.manager
+        let results = try concurrentMap([true, false]) { slow in
+            if slow { return try manager.startBranch("feature/slow", from: "main", in: context).slot }
+            defer { try? Data().write(to: pool.appendingPathComponent("finish")) }
+            for _ in 0..<500 where !FileManager.default.fileExists(atPath: pool.appendingPathComponent("running").path) {
+                usleep(20_000)
+            }
+            let listed = try manager.list(in: context).first { $0.branch == "feature/slow" }
+            #expect(listed?.busy == true)
+            for operation in [
+                { _ = try manager.release("feature/slow", in: context, force: true) },
+                { _ = try manager.startBranch("feature/slow", in: context) },
+            ] {
+                do {
+                    try operation()
+                    Issue.record("A slot that is being set up must stay reserved")
+                } catch let error as TreepoolError {
+                    #expect(error.exitCode == 8)
+                }
+            }
+            return try manager.startBranch("feature/quick", from: "main", in: context).slot
+        }
+        #expect(results.map(\.branch) == ["feature/slow", "feature/quick"])
+        #expect(results.allSatisfy { !$0.busy })
+        #expect(try manager.release("feature/slow", in: context).detached)
+    }
+
+    @Test
+    func resumeRerunsFailedHooksWithoutCopyingAgain() throws {
+        let fixture = try Fixture(); defer { fixture.cleanup() }
+        _ = try fixture.manager.initialize(at: fixture.repository, slotCount: 1)
+        try fixture.run("git", ["config", "core.excludesFile", fixture.temporaryDirectory.appendingPathComponent("ignore").path], at: fixture.repository)
+        try Data(".env\n".utf8).write(to: fixture.temporaryDirectory.appendingPathComponent("ignore"))
+        try Data("original".utf8).write(to: fixture.repository.appendingPathComponent(".env"))
+        try fixture.writeConfig(.init(
+            baseBranch: "main",
+            pool: .init(size: 1, root: "../sample.worktrees"),
+            copyPatterns: [".env"],
+            hooks: .init(postAssign: ["echo run >> ../runs; test -e ../ready"])
+        ))
+        let context = try fixture.manager.context(at: fixture.repository)
+        let pool = fixture.temporaryDirectory.appendingPathComponent("sample.worktrees")
+        let environment = pool.appendingPathComponent("tree-1/.env")
+        func runs() throws -> Int {
+            try String(contentsOf: pool.appendingPathComponent("runs"), encoding: .utf8).split(separator: "\n").count
+        }
+
+        #expect(throws: TreepoolError.self) { try fixture.manager.startBranch("feature/retry", in: context) }
+        try Data("edited".utf8).write(to: environment)
+        #expect(throws: TreepoolError.self) { try fixture.manager.startBranch("feature/retry", in: context) }
+        #expect(try runs() == 2)
+        try Data().write(to: pool.appendingPathComponent("ready"))
+        #expect(try fixture.manager.startBranch("feature/retry", in: context).action == .resumed)
+        #expect(try runs() == 3)
+        #expect(try String(contentsOf: environment, encoding: .utf8) == "edited")
+        _ = try fixture.manager.startBranch("feature/retry", in: context)
+        #expect(try runs() == 3)
+    }
+
+    @Test(arguments: [nil, "README.md"])
+    func slotsWithStrandedCommitsAreSkipped(fingerprint: String?) throws {
+        let fixture = try Fixture(); defer { fixture.cleanup() }
+        _ = try fixture.manager.initialize(at: fixture.repository, slotCount: 2)
+        try fixture.writeConfig(.init(
+            baseBranch: "main", pool: .init(size: 2, root: "../sample.worktrees"), fingerprint: fingerprint
+        ))
+        let context = try fixture.manager.context(at: fixture.repository)
+        let slot = fixture.temporaryDirectory.appendingPathComponent("sample.worktrees/tree-1")
+        #expect(try fixture.run("git", ["commit", "--allow-empty", "-m", "stranded"], at: slot).status == 0)
 
         #expect(throws: TreepoolError.self) {
-            try fixture.manager.release(atPath: original.path, expectingBranch: "feature/original", in: context, force: true)
+            try fixture.manager.startBranch("feature/requested", in: context, slot: "tree-1")
         }
-        #expect(try String(contentsOf: tracked, encoding: .utf8) == "replacement edits")
-        #expect(try fixture.manager.worktree(atPath: replacement.path, in: context).branch == "feature/replacement")
-        #expect(!FileManager.default.fileExists(atPath: slot.deletingLastPathComponent().appendingPathComponent("release-hook-ran").path))
+        let started = try fixture.manager.startBranch("feature/other", in: context)
+        #expect(started.slot.name == "tree-2")
+        #expect(started.warnings.count == 1)
+        do {
+            _ = try fixture.manager.startBranch("feature/full", in: context)
+            Issue.record("A stranded slot must not be reused")
+        } catch let error as TreepoolError {
+            #expect(error.code == "no_available_slot")
+            #expect(error.description.contains("tree-1"))
+        }
+        #expect(try fixture.run("git", ["branch", "saved"], at: slot).status == 0)
+        #expect(try fixture.manager.startBranch("feature/full", in: context).slot.name == "tree-1")
+    }
 
-        let released = try fixture.manager.release(atPath: replacement.path, expectingBranch: "feature/replacement", in: context, force: true)
-        #expect(released.detached && released.clean)
+    @Test
+    func releasedSlotIsReusableAfterItsBranchIsDeleted() throws {
+        let fixture = try Fixture(); defer { fixture.cleanup() }
+        let context = try fixture.manager.initialize(at: fixture.repository, slotCount: 1)
+        let active = try fixture.manager.createBranch("feature/merged", from: "main", in: context)
+        try fixture.run("git", ["commit", "--allow-empty", "-m", "work"], at: URL(fileURLWithPath: active.path))
+        _ = try fixture.manager.release("feature/merged", in: context)
+        #expect(try fixture.run("git", ["branch", "-D", "feature/merged"], at: fixture.repository).status == 0)
+        #expect(try fixture.manager.startBranch("feature/next", from: "main", in: context).warnings.isEmpty)
+    }
+
+    @Test
+    func createdBranchesDoNotTrackTheirBase() throws {
+        let fixture = try Fixture(); defer { fixture.cleanup() }
+        let remote = fixture.temporaryDirectory.appendingPathComponent("remote.git").path
+        try fixture.run("git", ["clone", "--bare", ".", remote], at: fixture.repository)
+        try fixture.run("git", ["remote", "add", "origin", remote], at: fixture.repository)
+        try fixture.run("git", ["fetch", "origin"], at: fixture.repository)
+        let context = try fixture.manager.initialize(at: fixture.repository, slotCount: 2)
+        _ = try fixture.manager.startBranch("feature/start", from: "origin/main", in: context)
+        _ = try fixture.manager.createBranch("feature/new", from: "origin/main", in: context)
+        for branch in ["feature/start", "feature/new"] {
+            #expect(try fixture.run("git", ["config", "branch.\(branch).merge"], at: fixture.repository).status == 1)
+        }
     }
 
     @Test
@@ -213,36 +358,63 @@ struct TreepoolCoreTests {
         #expect(try fixture.run("git", ["rev-parse", "refs/heads/feature/force"], at: root).stdout == active.head)
     }
 
-    @Test(arguments: ["staged", "untracked", "intent-to-add", "empty-intent-to-add"])
-    func forceReleaseRefusesProtectedChangesBeforeDiscardingAnything(kind: String) throws {
+    @Test(arguments: ["staged", "staged-new", "untracked", "intent-to-add", "nested-repository"])
+    func forceReleaseDiscardsStagedAndUntrackedChanges(kind: String) throws {
         let fixture = try Fixture(); defer { fixture.cleanup() }
         let context = try fixture.manager.initialize(at: fixture.repository, slotCount: 1)
-        let active = try fixture.manager.createBranch("feature/protected", from: "main", in: context)
+        let active = try fixture.manager.createBranch("feature/discard", from: "main", in: context)
         let root = URL(fileURLWithPath: active.path)
-        let newContents = kind == "empty-intent-to-add" ? "" : "untracked\n"
+        let readme = root.appendingPathComponent("README.md")
+        let added = root.appendingPathComponent("new/file.txt")
         if kind == "staged" {
-            try Data("staged\n".utf8).write(to: root.appendingPathComponent("README.md"))
+            try Data("staged\n".utf8).write(to: readme)
             try fixture.run("git", ["add", "README.md"], at: root)
         } else {
-            try Data(newContents.utf8).write(to: root.appendingPathComponent("new.txt"))
-            if kind == "intent-to-add" || kind == "empty-intent-to-add" {
-                #expect(try fixture.run("git", ["add", "-N", "new.txt"], at: root).status == 0)
+            let directory = added.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data("new\n".utf8).write(to: added)
+            switch kind {
+            case "staged-new": try fixture.run("git", ["add", "new/file.txt"], at: root)
+            case "intent-to-add": try fixture.run("git", ["add", "-N", "new/file.txt"], at: root)
+            case "nested-repository": try fixture.run("git", ["init"], at: directory)
+            default: break
             }
         }
-        try Data("unstaged\n".utf8).write(to: root.appendingPathComponent("README.md"))
-        let before = try fixture.run("git", ["status", "--porcelain"], at: root).stdout
+        try Data("unstaged\n".utf8).write(to: readme)
+
+        #expect(throws: TreepoolError.self) { try fixture.manager.release(active.name, in: context) }
+        #expect(try String(contentsOf: readme, encoding: .utf8) == "unstaged\n")
+
+        let released = try fixture.manager.release(active.name, in: context, force: true)
+        #expect(released.detached && released.clean)
+        #expect(try fixture.run("git", ["status", "--porcelain"], at: root).stdout.isEmpty)
+        #expect(try String(contentsOf: readme, encoding: .utf8) == "hello\n")
+        #expect(!FileManager.default.fileExists(atPath: added.path))
+        #expect(try fixture.run("git", ["rev-parse", "refs/heads/feature/discard"], at: root).stdout == active.head)
+    }
+
+    @Test
+    func forceReleaseRefusesSubmoduleChangesBeforeDiscardingAnything() throws {
+        let fixture = try Fixture(); defer { fixture.cleanup() }
+        let context = try fixture.manager.initialize(at: fixture.repository, slotCount: 1)
+        let active = try fixture.manager.createBranch("feature/submodule", from: "main", in: context)
+        let root = URL(fileURLWithPath: active.path)
+        let submodule = root.appendingPathComponent("library")
+        try fixture.run(
+            "git", ["-c", "protocol.file.allow=always", "submodule", "add", fixture.repository.path, "library"],
+            at: root
+        )
+        try fixture.run("git", ["commit", "-m", "add submodule"], at: root)
+        try Data("edited\n".utf8).write(to: submodule.appendingPathComponent("README.md"))
+        let untracked = root.appendingPathComponent("new.txt")
+        try Data("new\n".utf8).write(to: untracked)
 
         #expect(throws: TreepoolError.self) {
             try fixture.manager.release(active.name, in: context, force: true)
         }
-        #expect(try fixture.run("git", ["status", "--porcelain"], at: root).stdout == before)
-        #expect(try String(contentsOf: root.appendingPathComponent("README.md"), encoding: .utf8) == "unstaged\n")
-        #expect(try fixture.run("git", ["branch", "--show-current"], at: root).stdout == "feature/protected")
-        if kind == "staged" {
-            #expect(try fixture.run("git", ["show", ":README.md"], at: root).stdout == "staged")
-        } else {
-            #expect(try String(contentsOf: root.appendingPathComponent("new.txt"), encoding: .utf8) == newContents)
-        }
+        #expect(FileManager.default.fileExists(atPath: untracked.path))
+        #expect(try String(contentsOf: submodule.appendingPathComponent("README.md"), encoding: .utf8) == "edited\n")
+        #expect(try fixture.run("git", ["branch", "--show-current"], at: root).stdout == "feature/submodule")
     }
 
     @Test
@@ -602,6 +774,29 @@ struct TreepoolCoreTests {
         let attributes = try FileManager.default.attributesOfItem(atPath: destination.appendingPathComponent("tool.sh").path)
         #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o755)
         #expect(try FileManager.default.destinationOfSymbolicLink(atPath: destination.appendingPathComponent("tool-link").path) == "tool.sh")
+    }
+
+    @Test
+    func copyPatternsStillMatchBelowPrunedDirectories() throws {
+        let fixture = try Fixture(); defer { fixture.cleanup() }
+        let files = [".env", "apps/web/.env", "apps/web/deep/.env", "config/a/local.json", "config/b/c/local.json", "node_modules/x/skip.js"]
+        for file in files {
+            let url = fixture.repository.appendingPathComponent(file)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(file.utf8).write(to: url)
+        }
+        func copied(_ patterns: [String]) throws -> Set<String> {
+            let destination = fixture.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+            _ = try fixture.manager.copyConfiguredFiles(from: fixture.repository, to: destination, patterns: patterns)
+            return Set(files.filter { FileManager.default.fileExists(atPath: destination.appendingPathComponent($0).path) })
+        }
+        #expect(try copied([".env"]) == [".env"])
+        #expect(try copied(["apps/*/.env"]) == ["apps/web/.env"])
+        #expect(try copied(["**/.env"]) == [".env", "apps/web/.env", "apps/web/deep/.env"])
+        #expect(try copied(["config/**/local.json"]) == ["config/a/local.json", "config/b/c/local.json"])
+        #expect(try copied(["config/*/local.json", ".env"]) == [".env", "config/a/local.json"])
+        #expect(try copied(["con**/local.json"]) == ["config/a/local.json", "config/b/c/local.json"])
     }
 
     @Test

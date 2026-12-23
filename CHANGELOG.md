@@ -4,6 +4,30 @@ All notable changes to Treepool are documented here.
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-23
+
+### Changed
+
+- Speed up `twt start`, `twt new`, `twt switch`, `twt release`, and `twt list` by removing repeated Git calls, checking only the slots each command needs, and inspecting worktrees in parallel.
+- Skip directories that cannot match `copyPatterns`, so a pattern such as `.env` no longer walks `node_modules`.
+- Resume a branch with `twt start` even when an unrelated worktree cannot be read.
+- Show slots with an unfinished rebase, merge, cherry-pick, revert, or bisect as `busy` in `twt list`, and add a `busy` field to its JSON output.
+- Run `postAssign` hooks after freeing the repository lock, so a slow setup reserves only its own slot and other `twt` commands keep working. The slot shows as `busy` until its hooks finish.
+- Make `twt release --force` discard all uncommitted changes, including staged changes and untracked files, instead of refusing them. Ignored files are kept, and changed submodules block it before anything is discarded.
+- Create branches without upstream tracking, so `--from origin/main` no longer makes `git pull` merge from `origin/main`.
+
+### Removed
+
+- Remove the macOS menu-bar app, its DMG release artifact, and `TREEPOOL_APP_DIR`; Treepool is now CLI-only. `twt uninstall` no longer removes `Treepool.app`, so delete an existing copy from `/Applications` manually.
+
+### Fixed
+
+- Ignore inherited repository variables such as `GIT_DIR`, so running `twt` from a Git hook cannot detach the primary checkout instead of the slot.
+- Never assign a slot with an unfinished Git operation, and refuse to release one before hooks run or `--force` discards anything.
+- Rerun unfinished `copyPatterns` and `postAssign` work when `twt start` resumes a branch whose setup failed or was interrupted, instead of reporting the slot as ready.
+- Skip idle slots holding commits that are not on any branch, with a warning, instead of abandoning those commits.
+- Report unexpected failures as JSON when `--json` is used.
+
 ## 0.2.3 - 2026-12-07
 
 ### Added

@@ -33,7 +33,8 @@ twt start <branch> --json
 
 `start` resumes a branch already active in a pool slot, switches an existing local or
 configured-remote branch into an idle slot, or creates an unknown branch. Creation uses the
-configured `baseBranch`; pass `--from` when it is empty or another ref is required. `--from`
+configured `baseBranch`; pass `--from` when it is empty or another ref is required. New branches
+have no upstream, so set one on the first push (`git push -u`). `--from`
 is ignored when the branch is resumed or switched. Pass `--slot <name-or-path>` when a
 specific clean, detached slot is required. Otherwise Treepool uses the configured `fingerprint`
 file to prefer an exact content match, then the smallest diff; without a usable fingerprint it
@@ -47,11 +48,14 @@ Copying refuses symbolic-link parent directories before replacing any matched fi
 a destination file symlink is replaced without modifying its target. Existing directories
 are not replaced by files. A copy failure can leave the branch checked out; report the
 failure and inspect the slot before retrying.
-A resumed `start` does not copy files or rerun assignment hooks. Report warning messages from
+A resumed `start` does not copy files or rerun assignment hooks once setup has finished. If setup
+failed or was interrupted, it resumes the unfinished copy and reruns all `postAssign` hooks. Report warning messages from
 command output, including patterns that matched no files.
 If `.twt.json` configures `hooks.postAssign`, Treepool runs those commands from the assigned
 slot before returning success. Report hook failures and do not continue work after a failed
-allocation command.
+allocation command. After fixing the cause, rerun `twt start <branch>`. Exit status `8` means setup
+or another operation is still running: wait and retry.
+A warning that a slot was skipped means it has commits on no branch. Report it; never discard them.
 Treepool does not fetch; fetch only when network changes are in scope. Use returned `data.path`
 for all work and verification. Keep concurrent tasks separate and do not edit the
 primary checkout after assignment. If capacity is exhausted, report `twt list --json`; never
@@ -71,26 +75,22 @@ twt release <exact-branch-slot-or-path> --json
 ```
 
 Release refuses tracked changes or non-ignored untracked files by default, detaches the slot,
-and preserves the branch. Only when the user explicitly authorizes discarding unstaged changes,
+and preserves the branch. Only when the user explicitly authorizes discarding all uncommitted work,
 use `twt release --force --json` (with an exact query when outside the slot). Force release
-discards unstaged tracked edits and deletions; staged changes, intent-to-add files (`git add -N`), and non-ignored untracked files
-block it before any changes are discarded. Ignored files are kept. If `.twt.json` configures
+permanently discards staged and unstaged changes and untracked files, including untracked nested
+repositories, so check `git status` first. Ignored files are kept. Changed submodules block it
+before anything is discarded. If `.twt.json` configures
 `hooks.preRelease`, Treepool runs those commands before discarding changes, checking cleanliness,
 and detaching. A failed hook stops force release too. Never alter work merely to make release
 succeed without explicit authorization. Do not bypass a Treepool operation lock.
 
+A slot with `busy: true` in `twt list --json` is running its setup hooks or has an unfinished
+rebase, merge, cherry-pick, revert, or bisect. Treepool neither assigns nor releases it, even with `--force`. Finish or abort the
+operation only if it belongs to your task; otherwise leave the slot alone.
+
 When the user requests a CLI upgrade, run `twt upgrade` from any directory. It installs the
 latest release and refreshes shell completions. Use `twt upgrade --to X.Y.Z` for a specific
 release. Repository configuration, worktrees, and installed agent guidance are preserved.
-
-The macOS menu-bar app is also distributed as an ad-hoc-signed DMG in GitHub Releases.
-Its release confirmation applies only to the branch shown. If the slot changes branches,
-review the new slot state before confirming again.
-If a repository refresh fails, the menu can still show its last known worktree status.
-Use Retry in the menu or `twt list --json` in that repository for a fresh check.
-Drag Treepool onto the Applications shortcut in the DMG window to install the app.
-The source installer also defaults to `/Applications`; `TREEPOOL_APP_DIR` overrides the app directory for source installation and uninstallation.
-Install the CLI separately; `twt upgrade` updates the CLI, not the app.
 
 Use `twt config --<harness> --remove` to remove one installed skill, or `twt uninstall` to
 remove Treepool and its unmodified skills. Neither changes repository worktrees or configuration.

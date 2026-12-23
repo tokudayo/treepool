@@ -3,6 +3,21 @@ import Foundation
 private struct CopyPatternMatcher {
     let pattern: String
     let regex: NSRegularExpression
+    /// Per-component matchers up to the first `**`, which can cross directory boundaries.
+    let fixedComponents: [NSRegularExpression]
+    let crossesDirectories: Bool
+
+    /// Whether any file below `directory` could match, so the walk can skip trees such as node_modules.
+    func canMatch(inside directory: String) -> Bool {
+        let components = directory.split(separator: "/").map(String.init)
+        guard crossesDirectories || components.count < fixedComponents.count else { return false }
+        return zip(components, fixedComponents).allSatisfy { component, regex in
+            regex.firstMatch(
+                in: component,
+                range: NSRange(component.startIndex..<component.endIndex, in: component)
+            ) != nil
+        }
+    }
 }
 
 extension TreepoolManager {
@@ -14,7 +29,14 @@ extension TreepoolManager {
         let normalizedPatterns = try normalizedCopyPatterns(patterns)
         guard !normalizedPatterns.isEmpty else { return [] }
         let matchers = try normalizedPatterns.map { pattern in
-            CopyPatternMatcher(pattern: pattern, regex: try globRegex(for: pattern))
+            let components = pattern.split(separator: "/").map(String.init)
+            let fixed = components.prefix { !$0.contains("**") }
+            return CopyPatternMatcher(
+                pattern: pattern,
+                regex: try globRegex(for: pattern),
+                fixedComponents: try fixed.map(globRegex),
+                crossesDirectories: fixed.count < components.count
+            )
         }
         let normalizedSourceRoot = sourceRoot.standardizedFileURL
         let prefix = normalizedSourceRoot.path.hasSuffix("/")
@@ -39,7 +61,9 @@ extension TreepoolManager {
             let isGitMetadata = relativePath == ".git" || relativePath.hasPrefix(".git/")
             let values = try standardized.resourceValues(forKeys: [.isDirectoryKey])
             if values.isDirectory == true {
-                if isGitMetadata { enumerator.skipDescendants() }
+                if isGitMetadata || !matchers.contains(where: { $0.canMatch(inside: relativePath) }) {
+                    enumerator.skipDescendants()
+                }
                 continue
             }
             if isGitMetadata { continue }

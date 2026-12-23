@@ -8,6 +8,12 @@ public struct CommandResult: Sendable {
 }
 
 public enum ProcessRunner {
+    /// Git exports these to hooks and aliases. Inherited values would redirect commands away from `directory`.
+    private static let repositoryVariables: Set<String> = [
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX",
+        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+    ]
+
     @discardableResult
     public static func run(
         _ executable: String,
@@ -26,9 +32,9 @@ public enum ProcessRunner {
             : URL(fileURLWithPath: "/usr/bin/env")
         process.arguments = executable.hasPrefix("/") ? arguments : [executable] + arguments
         process.currentDirectoryURL = directory
-        if let environment {
-            process.environment = ProcessInfo.processInfo.environment.merging(environment) { _, new in new }
-        }
+        process.environment = ProcessInfo.processInfo.environment
+            .filter { !repositoryVariables.contains($0.key) }
+            .merging(environment ?? [:]) { _, new in new }
 
         if streamOutput {
             process.standardOutput = FileHandle.standardError

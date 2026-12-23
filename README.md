@@ -24,7 +24,6 @@ The primary motivation is that additional setups, especially installing dependen
 - Reusable, pre-warmed worktree slots for parallel work.
 - One-command task pickup with `twt start`, whether the branch is active, existing, or new.
 - Easy integration with agentic coding tools.
-- Optional macOS menu-bar for viewing configured repositories.
 
 ## Requirements
 
@@ -70,12 +69,6 @@ swift test
 scripts/install.sh
 ```
 
-Starting with v0.2.3, download `treepool-v<VERSION>-macos-arm64.dmg` from [GitHub Releases](https://github.com/tokudayo/Treepool/releases/latest) for the optional menu-bar app. Open the disk image and drag `Treepool.app` to Applications. The DMG includes the app; install the CLI separately using the command above.
-
-The app is ad-hoc signed, without Developer ID signing or Apple notarization. If macOS blocks the first launch, dismiss the alert, go to **System Settings → Privacy & Security**, and choose **Open Anyway** for Treepool, then confirm **Open**. See [Apple’s instructions](https://support.apple.com/102445). No global security settings need to be disabled.
-
-The source installer also installs `Treepool.app` in `/Applications`.
-
 Uninstall binaries and installed agent guidance without touching repository
 configuration or worktrees:
 
@@ -113,10 +106,11 @@ twt release
 Release refuses dirty worktrees, detaches the clean slot, and preserves the
 branch. Treepool never deletes branches.
 
-Use `twt release --force` to discard unstaged tracked edits and deletions before
-releasing. Staged changes, intent-to-add files (`git add -N`), and non-ignored untracked files block force release
-before any changes are discarded. Ignored files are kept. Pre-release hooks
-run first; a failed hook stops force release too.
+Use `twt release --force` to permanently discard all uncommitted changes before
+releasing: staged and unstaged edits, deletions, and untracked files, including
+untracked nested repositories. Ignored files are kept. Pre-release hooks run
+first. A failed hook, an unfinished Git operation, or a changed submodule stops
+force release before anything is discarded.
 
 ## Commands
 
@@ -128,8 +122,8 @@ run first; a failed hook stops force release too.
 | `twt start BRANCH [--from REF] [--slot SLOT]` | Resume an active pool branch, switch an existing branch, or create a new branch. For most use cases, just use this instead of thinking between `twt new` and `twt switch`.  |
 | `twt new BRANCH [--from REF] [--slot SLOT]` | Create a branch from `REF` or the configured base branch. |
 | `twt switch BRANCH [--slot SLOT]` | Assign an existing local or `origin` branch to an idle slot. |
-| `twt list` | Show branches, cleanliness, state, and paths. |
-| `twt release [QUERY] [--force]` | Detach an assigned slot while preserving its branch; `--force` discards unstaged tracked changes. |
+| `twt list` | Show branches, cleanliness, state, and paths. `busy` marks running setup or an unfinished rebase, merge, cherry-pick, revert, or bisect. |
+| `twt release [QUERY] [--force]` | Detach an assigned slot while preserving its branch; `--force` discards all uncommitted changes, including untracked files. |
 | `twt upgrade [--to VERSION]` | Install the latest CLI release, or a specific version, and refresh shell completions. |
 | `twt uninstall` | Remove Treepool and installed agent guidance while preserving repository state. |
 
@@ -180,7 +174,7 @@ Run your repository's usual setup commands in each assigned slot as needed.
 | `pool.pattern` | string | `"tree-{index}"` | Slot directory name pattern. Must contain exactly one `{index}` and produce unique single-component names. |
 | `fingerprint` | string | omitted | Repository-relative file used to select an idle slot for `twt start`, `twt new`, and `twt switch`. Treepool prefers an exact Git blob hash match; otherwise it chooses the slot whose retained version has the fewest changed lines. Ties use the oldest idle slot. Wildcards are not supported. |
 | `copyPatterns` | string array | `[]` | Repository-relative glob patterns copied from the primary checkout into slots assigned by `twt start`, `twt new`, and `twt switch`. Supports `*`, `?`, and `**`. Patterns must not be absolute, contain empty path components, contain `..`, or target `.git` metadata. |
-| `hooks.postAssign` | string array | `[]` | Shell commands run from the assigned slot after `twt start`, `twt new`, or `twt switch` checks out the branch and applies `copyPatterns`. A resumed `twt start` does not rerun assignment work. Commands run in order; the first non-zero exit stops the command. |
+| `hooks.postAssign` | string array | `[]` | Shell commands run from the assigned slot after `twt start`, `twt new`, or `twt switch` checks out the branch and applies `copyPatterns`. Commands run in order; the first non-zero exit stops the command. Only the assigned slot is reserved while they run. If setup fails or is interrupted, `twt start` on the same branch reruns all hooks, so make them safe to repeat; a resumed branch whose setup finished does not rerun them. |
 | `hooks.preRelease` | string array | `[]` | Shell commands run from the assigned slot before `twt release` detaches it. Commands run in order; the first non-zero exit stops release and leaves the slot active. |
 
 When `copyPatterns` is set, matching files are copied to the same relative paths
@@ -229,23 +223,14 @@ twt config --codex --remove
 
 Removal preserves modified skill files unless `--force` is passed.
 
-## macOS menu-bar app
-
-Open `Treepool.app` from Applications, choose **Add Repository…**, then select a
-repository with `.twt.json`. The app shows worktree status, can reveal or copy
-worktree paths, and can release active slots. Choosing **Release Slot…** for a
-dirty slot warns you and offers **Abort** or **Force Release**, with the same
-behavior as `twt release --force`. The confirmation stays attached to the menu,
-and the menu remains open after confirming or aborting. Configure repositories
-with `twt init` or `twt setup` before adding them.
-
 ## Troubleshooting
 
-- Dirty slots are refused by default; commit or resolve changes, or use `twt release --force` to discard unstaged tracked changes. Staged changes and untracked files still block release.
+- Dirty slots are refused by default; commit or resolve changes, or use `twt release --force` to discard them all, including untracked files.
 - An exhausted pool is shown by `twt list`; Treepool never repurposes active slots.
 - Treepool does not fetch. Fetch missing remote refs with Git before `start`, `new`, or `switch`.
 - Run `twt repair --dry-run` for a missing configured slot.
-- Exit status `8` means another lifecycle operation holds the repository lock.
+- Exit status `8` means another lifecycle operation holds the repository lock, or the slot's setup is still running.
+- An idle slot with commits that are not on any branch is skipped. In that slot, run `git switch -c BRANCH` to keep them or `git switch --detach BASE` to discard them.
 
 ## Development
 
@@ -267,7 +252,7 @@ for the release process and retry instructions.
 | `4` | No available slot, no match, or ambiguous query |
 | `5` | Unsafe action, such as releasing a dirty slot |
 | `6` | Git failure |
-| `8` | Another Treepool operation is already running |
+| `8` | Another Treepool operation or slot setup is already running |
 
 Successful `--json` responses and parsed runtime failures use a schema-versioned
 envelope. Argument-parser usage errors remain human-readable text. Schema version

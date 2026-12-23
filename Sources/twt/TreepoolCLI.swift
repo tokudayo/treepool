@@ -84,14 +84,7 @@ enum CLI {
             try body()
         } catch let error as TreepoolError {
             if json {
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-                let envelope = JSONErrorEnvelope(
-                    command: command,
-                    error: .init(code: error.code, message: error.description)
-                )
-                let data = (try? encoder.encode(envelope)) ?? Data()
-                FileHandle.standardError.write(data + Data("\n".utf8))
+                writeJSONError(code: error.code, message: error.description, command: command)
             } else {
                 FileHandle.standardError.write(Data("twt: \(error.description)\n".utf8))
                 if let suggestion = error.suggestion {
@@ -99,7 +92,18 @@ enum CLI {
                 }
             }
             throw ExitCode(error.exitCode)
+        } catch where json && !(error is ExitCode) {
+            writeJSONError(code: "internal_error", message: error.localizedDescription, command: command)
+            throw ExitCode.failure
         }
+    }
+
+    private static func writeJSONError(code: String, message: String, command: String) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let envelope = JSONErrorEnvelope(command: command, error: .init(code: code, message: message))
+        let data = (try? encoder.encode(envelope)) ?? Data()
+        FileHandle.standardError.write(data + Data("\n".utf8))
     }
 
     static func printSlot(_ slot: WorktreeInfo, warnings: [String] = []) {
@@ -119,7 +123,7 @@ enum CLI {
                 + pad("BRANCH", to: branchWidth) + "  STATE     PATH"
         )
         for item in items {
-            let state = item.clean ? (item.detached ? "idle" : "active") : "dirty"
+            let state = item.busy ? "busy" : item.clean ? (item.detached ? "idle" : "active") : "dirty"
             print(
                 pad(item.name, to: nameWidth) + "  "
                     + pad(item.branch ?? "(detached)", to: branchWidth) + "  "
@@ -350,7 +354,7 @@ struct Release: ParsableCommand {
     @Argument(help: "Slot, branch, or partial name. Defaults to the current managed slot.")
     var query: String?
 
-    @Flag(name: .long, help: "Discard unstaged tracked changes before release. Staged changes, intent-to-add files, and untracked files are refused.")
+    @Flag(name: .long, help: "Permanently discard all uncommitted changes before release, including staged changes and untracked files. Ignored files are kept.")
     var force = false
 
     @Flag(name: .long, help: "Emit machine-readable JSON.")
@@ -408,19 +412,12 @@ struct Uninstall: ParsableCommand {
             default: home.appendingPathComponent(".config/fish/completions")
         )
 
-        var targets = [
+        let targets = [
             zshDirectory.appendingPathComponent("_twt"),
             bashDirectory.appendingPathComponent("twt"),
             fishDirectory.appendingPathComponent("twt.fish"),
         ]
         let skillTargets = SkillTarget.all(in: home).map(\.path)
-        #if os(macOS)
-        let appDirectory = directory(
-            "TREEPOOL_APP_DIR",
-            default: URL(fileURLWithPath: "/Applications", isDirectory: true)
-        )
-        targets.append(appDirectory.appendingPathComponent("Treepool.app"))
-        #endif
         let binaryTarget = binDirectory.appendingPathComponent("twt")
 
         var removed: [String] = []

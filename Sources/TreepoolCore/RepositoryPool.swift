@@ -112,17 +112,24 @@ extension TreepoolManager {
         let plannedCreates = missing + stale
         if !dryRun, !plannedCreates.isEmpty {
             let base = try resolvedBase(in: context)
+            let idleHead = try gitOutput(["rev-parse", "--verify", "\(base)^{commit}"], at: context.mainRoot)
+            var state = try loadState(context)
             var completed: [String] = []
+            func complete(_ path: String) throws {
+                completed.append(path)
+                state.slots[URL(fileURLWithPath: path).lastPathComponent, default: SlotState()].idleHead = idleHead
+                try saveState(state, context)
+            }
             do {
                 for path in stale {
                     let registeredPath = byPath[path]?.path ?? path
                     try git(["worktree", "remove", "--force", registeredPath], at: context.mainRoot)
                     try addDetachedWorktree(at: path, base: base, context: context, force: true)
-                    completed.append(path)
+                    try complete(path)
                 }
                 for path in missing {
                     try addDetachedWorktree(at: path, base: base, context: context)
-                    completed.append(path)
+                    try complete(path)
                 }
             } catch {
                 throw TreepoolError.git(

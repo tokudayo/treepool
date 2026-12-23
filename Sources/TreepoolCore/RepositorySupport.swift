@@ -206,6 +206,7 @@ extension TreepoolManager {
     }
 
     func gitStatusClean(at directory: URL) throws -> Bool {
+        // Keep Git's optional index refresh: without it, stale file timestamps make every later status slow.
         try gitOutput(["status", "--porcelain", "--untracked-files=normal"], at: directory).isEmpty
     }
 

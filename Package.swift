@@ -1,11 +1,11 @@
 // swift-tools-version: 6.0
 import PackageDescription
 
-var products: [Product] = [
+let products: [Product] = [
     .executable(name: "twt", targets: ["twt"]),
 ]
 
-var targets: [Target] = [
+let targets: [Target] = [
     .target(name: "TreepoolCore"),
     .executableTarget(
         name: "twt",
@@ -49,17 +49,6 @@ var targets: [Target] = [
         dependencies: ["VersionGenerator"]
     ),
 ]
-
-#if os(macOS)
-products.append(.executable(name: "TreepoolMenu", targets: ["TreepoolMenu"]))
-targets.append(
-    .executableTarget(
-        name: "TreepoolMenu",
-        dependencies: ["TreepoolCore"],
-        resources: [.process("Resources")]
-    )
-)
-#endif
 
 let package = Package(
     name: "Treepool",

@@ -56,6 +56,12 @@ set -e
 test "$STATUS" -eq 3
 grep -q '"code" : "already_configured"' "$STAGE/error.json"
 
+# Git exports GIT_DIR to hooks; it must not redirect a release to the primary checkout.
+"$TWT" start smoke/env --from main --json >/dev/null
+GIT_DIR="$REPO/.git" "$TWT" release smoke/env --json | grep '"detached" : true' >/dev/null
+test "$(git symbolic-ref --short HEAD)" = main
+"$TWT" list --json | grep '"busy" : false' >/dev/null
+
 INSTALL="$STAGE/install"
 mkdir -p "$INSTALL/bin" "$INSTALL/zsh" "$INSTALL/bash" "$INSTALL/fish"
 install -m 0755 "$TWT" "$INSTALL/bin/twt"
@@ -82,20 +88,15 @@ test "$STATUS" -ne 0
 test -f "${SKILLS[0]}"
 HOME="$INSTALL/home" "$INSTALL/bin/twt" config --codex --remove --force >/dev/null
 HOME="$INSTALL/home" "$INSTALL/bin/twt" config --codex >/dev/null
-if [[ "$(uname -s)" == "Darwin" ]]; then
-  mkdir -p "$INSTALL/apps/Treepool.app"
-fi
 TREEPOOL_BIN_DIR="$INSTALL/bin" \
 TREEPOOL_COMPLETION_DIR="$INSTALL/zsh" \
 TREEPOOL_BASH_COMPLETION_DIR="$INSTALL/bash" \
 TREEPOOL_FISH_COMPLETION_DIR="$INSTALL/fish" \
-TREEPOOL_APP_DIR="$INSTALL/apps" \
 HOME="$INSTALL/home" \
   "$INSTALL/bin/twt" uninstall >/dev/null
 test ! -e "$INSTALL/bin/twt"
 test ! -e "$INSTALL/zsh/_twt"
 test ! -e "$INSTALL/bash/twt"
 test ! -e "$INSTALL/fish/twt.fish"
-test ! -e "$INSTALL/apps/Treepool.app"
 for skill in "${SKILLS[@]}"; do test ! -e "$skill"; done
 test -f "$REPO/.twt.json"
