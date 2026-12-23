@@ -131,22 +131,9 @@ extension TreepoolManager {
         }
     }
 
-    /// Releases the exact slot only if it still holds the branch presented for confirmation.
-    public func release(
-        atPath path: String,
-        expectingBranch branch: String,
-        in context: RepositoryContext,
-        force: Bool = false
-    ) throws -> WorktreeInfo {
-        try release(in: context, force: force, expectingBranch: branch) { _ in
-            try rawWorktree(atPath: path, in: context)
-        }
-    }
-
     private func release(
         in context: RepositoryContext,
         force: Bool,
-        expectingBranch expectedBranch: String? = nil,
         select: (RuntimeState) throws -> RawWorktree
     ) throws -> WorktreeInfo {
         let lock = try acquireLock(context)
@@ -157,12 +144,6 @@ extension TreepoolManager {
         guard let name = slotName(for: slotURL, context: context) else {
             throw TreepoolError.unsafe("\(slot.path) is not a managed pool slot.")
         }
-        func verifyBranch(_ actualBranch: String?) throws {
-            if let expectedBranch, actualBranch != expectedBranch {
-                throw TreepoolError.unsafe("\(name) no longer holds '\(expectedBranch)'. Review the slot before releasing it.")
-            }
-        }
-        try verifyBranch(slot.branch)
         guard !slot.detached else {
             throw TreepoolError.unsafe("\(name) is already idle.")
         }
@@ -171,7 +152,6 @@ extension TreepoolManager {
         }
         try runHooks(context.config.hooks.preRelease, name: "preRelease", at: slotURL)
         let afterHooks = try info(forPath: slot.path, context: context, state: state)
-        try verifyBranch(afterHooks.branch)
         var clean = afterHooks.clean
         if force, afterHooks.exists, !clean {
             try discardUnstagedChanges(at: slotURL, slotName: name)

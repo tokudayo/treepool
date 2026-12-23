@@ -24,7 +24,6 @@ The primary motivation is that additional setups, especially installing dependen
 - Reusable, pre-warmed worktree slots for parallel work.
 - One-command task pickup with `twt start`, whether the branch is active, existing, or new.
 - Easy integration with agentic coding tools.
-- Optional macOS menu-bar for viewing configured repositories.
 
 ## Requirements
 
@@ -69,12 +68,6 @@ swift build
 swift test
 scripts/install.sh
 ```
-
-Starting with v0.2.3, download `treepool-v<VERSION>-macos-arm64.dmg` from [GitHub Releases](https://github.com/tokudayo/Treepool/releases/latest) for the optional menu-bar app. Open the disk image and drag `Treepool.app` to Applications. The DMG includes the app; install the CLI separately using the command above.
-
-The app is ad-hoc signed, without Developer ID signing or Apple notarization. If macOS blocks the first launch, dismiss the alert, go to **System Settings → Privacy & Security**, and choose **Open Anyway** for Treepool, then confirm **Open**. See [Apple’s instructions](https://support.apple.com/102445). No global security settings need to be disabled.
-
-The source installer also installs `Treepool.app` in `/Applications`.
 
 Uninstall binaries and installed agent guidance without touching repository
 configuration or worktrees:
@@ -228,16 +221,6 @@ twt config --codex --remove
 ```
 
 Removal preserves modified skill files unless `--force` is passed.
-
-## macOS menu-bar app
-
-Open `Treepool.app` from Applications, choose **Add Repository…**, then select a
-repository with `.twt.json`. The app shows worktree status, can reveal or copy
-worktree paths, and can release active slots. Choosing **Release Slot…** for a
-dirty slot warns you and offers **Abort** or **Force Release**, with the same
-behavior as `twt release --force`. The confirmation stays attached to the menu,
-and the menu remains open after confirming or aborting. Configure repositories
-with `twt init` or `twt setup` before adding them.
 
 ## Troubleshooting
 

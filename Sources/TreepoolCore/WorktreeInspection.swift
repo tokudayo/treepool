@@ -24,10 +24,6 @@ extension TreepoolManager {
         }
     }
 
-    public func worktree(atPath path: String, in context: RepositoryContext) throws -> WorktreeInfo {
-        try info(forPath: path, context: context, state: loadState(context))
-    }
-
     func gitMetadata(at directory: URL) throws -> GitMetadata {
         let inside = try ProcessRunner.run(
             "git", ["rev-parse", "--is-inside-work-tree"],

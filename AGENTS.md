@@ -1,7 +1,7 @@
 # Treepool
 
 - Swift 6 package; run `swift test` and `swift build -c release --product twt` before handoff.
-- Keep lifecycle actions in the CLI; menu-bar release must use `TreepoolCore` with identical safety guarantees.
+- Treepool is CLI-only; keep lifecycle logic and its safety guarantees in `TreepoolCore`, exposed through `twt`.
 - `twt release` must refuse dirty worktrees by default and preserve branches; explicit `--force` may discard unstaged tracked changes, but staged changes and non-ignored untracked files must block it before anything is discarded.
 - Agent guidance is opt-in through `twt config --codex`, `--claude-code`, `--opencode`, or `--pi`.
 - Update `skills/use-treepool-worktrees/SKILL.md` whenever commands or workflow behavior change; `Sources/twt/WorktreeSkill.swift` exposes the document embedded at build time.
@@ -9,5 +9,5 @@
 - Merge only validated feature work into the release branch.
 - During development, keep `VERSION` at the latest published version and changes under `CHANGELOG.md` → `Unreleased`.
 - Once finalized, bump `VERSION`, create the dated changelog section, and raise a PR from the release branch to `main`.
-- Keep changelog sections grouped under applicable `Added`, `Changed`, `Fixed`, and `Documentation` headings; never manually wrap bullets.
+- Keep changelog sections grouped under applicable `Added`, `Changed`, `Removed`, `Fixed`, and `Documentation` headings; never manually wrap bullets.
 - After a `release/vX.Y.Z` PR merges into `main`, successful main push CI triggers `Prepare release tag`, which validates the branch, `VERSION`, and dated changelog, creates the annotated tag at the tested merge commit, and dispatches the Release workflow. Do not manually tag normal releases; tag/version mismatches and conflicting tags fail automation.

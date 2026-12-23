@@ -24,22 +24,6 @@ install -m 0644 "$STAGE/_twt" "$COMPLETION_DIR/_twt"
 install -m 0644 "$STAGE/twt.bash" "$BASH_COMPLETION_DIR/twt"
 install -m 0644 "$STAGE/twt.fish" "$FISH_COMPLETION_DIR/twt.fish"
 
-if [[ "$(uname -s)" == "Darwin" ]]; then
-  APP_DIR="${TREEPOOL_APP_DIR:-/Applications}"
-  swift build -c release --product TreepoolMenu
-  APP_STAGE="$STAGE/Treepool.app"
-  mkdir -p "$APP_DIR"
-  "$ROOT/scripts/package-app.sh" .build/release/TreepoolMenu "$APP_STAGE"
-  rm -rf "$APP_DIR/Treepool.app"
-  cp -R "$APP_STAGE" "$APP_DIR/Treepool.app"
-  touch "$APP_DIR/Treepool.app"
-  LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-  if [[ -x "$LSREGISTER" ]]; then
-    "$LSREGISTER" -f "$APP_DIR/Treepool.app"
-  fi
-  echo "Installed app: $APP_DIR/Treepool.app"
-fi
-
 echo "Installed CLI: $BIN_DIR/twt"
 
 if [[ ":${PATH:-}:" != *":$BIN_DIR:"* ]]; then

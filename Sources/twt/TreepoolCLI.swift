@@ -408,19 +408,12 @@ struct Uninstall: ParsableCommand {
             default: home.appendingPathComponent(".config/fish/completions")
         )
 
-        var targets = [
+        let targets = [
             zshDirectory.appendingPathComponent("_twt"),
             bashDirectory.appendingPathComponent("twt"),
             fishDirectory.appendingPathComponent("twt.fish"),
         ]
         let skillTargets = SkillTarget.all(in: home).map(\.path)
-        #if os(macOS)
-        let appDirectory = directory(
-            "TREEPOOL_APP_DIR",
-            default: URL(fileURLWithPath: "/Applications", isDirectory: true)
-        )
-        targets.append(appDirectory.appendingPathComponent("Treepool.app"))
-        #endif
         let binaryTarget = binDirectory.appendingPathComponent("twt")
 
         var removed: [String] = []

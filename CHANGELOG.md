@@ -4,6 +4,10 @@ All notable changes to Treepool are documented here.
 
 ## Unreleased
 
+### Removed
+
+- Remove the macOS menu-bar app, its DMG release artifact, and `TREEPOOL_APP_DIR`; Treepool is now CLI-only. `twt uninstall` no longer removes `Treepool.app`, so delete an existing copy from `/Applications` manually.
+
 ## 0.2.3 - 2026-12-07
 
 ### Added
