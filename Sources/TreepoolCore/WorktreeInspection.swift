@@ -106,7 +106,8 @@ extension TreepoolManager {
         state: RuntimeState
     ) throws -> WorktreeInfo {
         let url = URL(fileURLWithPath: raw.path)
-        let name = slotName(for: url, context: context) ?? (
+        let slot = slotName(for: url, context: context)
+        let name = slot ?? (
             url.standardizedFileURL.path == context.mainRoot.standardizedFileURL.path
                 ? context.mainRoot.lastPathComponent
                 : url.lastPathComponent
@@ -119,9 +120,10 @@ extension TreepoolManager {
             head: raw.head,
             detached: raw.detached,
             clean: exists ? try gitStatusClean(at: url) : false,
-            busy: hasUnfinishedOperation(at: url),
+            busy: hasUnfinishedOperation(at: url)
+                || slot.map { SlotSetup.isRunning(slot: $0, context: context) } ?? false,
             lastUsed: state.slots[name]?.lastUsed,
-            isPoolSlot: slotName(for: url, context: context) != nil,
+            isPoolSlot: slot != nil,
             exists: exists
         )
     }
@@ -150,7 +152,7 @@ extension TreepoolManager {
         _ state: RuntimeState,
         requestedSlot: String? = nil,
         fingerprintRef: String? = nil
-    ) throws -> WorktreeInfo {
+    ) throws -> (slot: WorktreeInfo, warnings: [String]) {
         let slots = try rawWorktrees(in: context).compactMap { raw -> (name: String, raw: RawWorktree)? in
             slotName(for: URL(fileURLWithPath: raw.path), context: context).map { ($0, raw) }
         }
@@ -160,7 +162,12 @@ extension TreepoolManager {
             guard slot.exists, slot.detached, slot.clean, !slot.busy else {
                 throw TreepoolError.unsafe("Requested slot \(slot.name) is not clean and detached.")
             }
-            return slot
+            guard try !hasStrandedCommits(slot, context: context, state: state) else {
+                throw TreepoolError.unsafe(
+                    "Requested slot \(slot.name) has commits that are not on any branch. Create a branch for them first."
+                )
+            }
+            return (slot, [])
         }
         let detached = slots.filter(\.raw.detached).enumerated().sorted {
             let left = state.slots[$0.element.name]?.lastUsed ?? .distantPast
@@ -172,20 +179,56 @@ extension TreepoolManager {
             let idleSlots = try concurrentMap(detached) { raw in
                 try self.makeInfo(raw: raw, context: context, state: state)
             }.filter { $0.clean && !$0.busy }
-            guard let oldest = idleSlots.first else { throw TreepoolError.noAvailableSlot }
-            return try selectFingerprintSlot(
-                from: idleSlots,
+            let stranded = try concurrentMap(idleSlots) { slot in
+                try self.hasStrandedCommits(slot, context: context, state: state)
+            }
+            let reusable = zip(idleSlots, stranded).filter { !$0.1 }.map(\.0)
+            let skipped = zip(idleSlots, stranded).filter(\.1).map(\.0.name)
+            guard let oldest = reusable.first else { throw unavailable(skipped) }
+            let selected = try selectFingerprintSlot(
+                from: reusable,
                 targetRef: fingerprintRef,
                 fingerprint: fingerprint,
                 context: context
             ) ?? oldest
+            return (selected, strandedWarnings(skipped))
         }
         // The oldest slot is usually clean, so inspect one at a time instead of scanning the pool.
+        var skipped: [String] = []
         for raw in detached {
             let slot = try makeInfo(raw: raw, context: context, state: state)
-            if slot.clean, !slot.busy { return slot }
+            guard slot.clean, !slot.busy else { continue }
+            if try hasStrandedCommits(slot, context: context, state: state) {
+                skipped.append(slot.name)
+            } else {
+                return (slot, strandedWarnings(skipped))
+            }
         }
-        throw TreepoolError.noAvailableSlot
+        throw unavailable(skipped)
+    }
+
+    /// Reusing a detached slot abandons commits that no branch, tag, or remote ref reaches.
+    /// The commit Treepool itself left there is exempt, because its branch may since have been deleted.
+    private func hasStrandedCommits(
+        _ slot: WorktreeInfo,
+        context: RepositoryContext,
+        state: RuntimeState
+    ) throws -> Bool {
+        let idleHead = state.slots[slot.name]?.idleHead
+        guard slot.head != idleHead else { return false }
+        return try !gitOutput(
+            ["rev-list", "--ignore-missing", "--max-count=1", slot.head, "--not"]
+                + [idleHead].compactMap { $0 } + ["--branches", "--tags", "--remotes"],
+            at: context.mainRoot
+        ).isEmpty
+    }
+
+    private func strandedWarnings(_ slots: [String]) -> [String] {
+        slots.map { "Skipped \($0): it has commits that are not on any branch. Create a branch there to keep them." }
+    }
+
+    private func unavailable(_ stranded: [String]) -> TreepoolError {
+        stranded.isEmpty ? .noAvailableSlot : .strandedCommits(stranded)
     }
 
     private func selectFingerprintSlot(

@@ -16,18 +16,19 @@ extension TreepoolManager {
         in context: RepositoryContext,
         slot requestedSlot: String? = nil
     ) throws -> SlotAssignmentResult {
-        let lock = try acquireLock(context)
-        defer { _ = lock }
-        try validateBranchName(branch, context)
-        let base = try resolveRef(from, in: context)
-        let slot = try assignIdleSlot(
-            in: context,
-            requestedSlot: requestedSlot,
-            fingerprintRef: base
-        ) { slotURL in
-            try git(["switch", "-c", branch, base], at: slotURL)
+        let assigned = try withLock(context) {
+            try validateBranchName(branch, context)
+            let base = try resolveRef(from, in: context)
+            return try assignIdleSlot(
+                to: branch,
+                in: context,
+                requestedSlot: requestedSlot,
+                fingerprintRef: base
+            ) { slotURL in
+                try createAndSwitch(to: branch, from: base, at: slotURL)
+            }
         }
-        return SlotAssignmentResult(slot: slot.info, warnings: slot.warnings)
+        return try finishSetup(assigned, in: context)
     }
 
     public func switchBranch(
@@ -43,17 +44,18 @@ extension TreepoolManager {
         in context: RepositoryContext,
         slot requestedSlot: String? = nil
     ) throws -> SlotAssignmentResult {
-        let lock = try acquireLock(context)
-        defer { _ = lock }
-        let location = try existingBranch(branch, context: context)
-        let slot = try assignIdleSlot(
-            in: context,
-            requestedSlot: requestedSlot,
-            fingerprintRef: location.ref
-        ) { slotURL in
-            try switchExistingBranch(branch, at: location, slotURL: slotURL)
+        let assigned = try withLock(context) {
+            let location = try existingBranch(branch, context: context)
+            return try assignIdleSlot(
+                to: branch,
+                in: context,
+                requestedSlot: requestedSlot,
+                fingerprintRef: location.ref
+            ) { slotURL in
+                try switchExistingBranch(branch, at: location, slotURL: slotURL)
+            }
         }
-        return SlotAssignmentResult(slot: slot.info, warnings: slot.warnings)
+        return try finishSetup(assigned, in: context)
     }
 
     /// Resumes an assigned pool branch, switches an existing branch into an idle slot,
@@ -64,9 +66,19 @@ extension TreepoolManager {
         in context: RepositoryContext,
         slot requestedSlot: String? = nil
     ) throws -> SlotStartResult {
-        let lock = try acquireLock(context)
-        defer { _ = lock }
+        let (action, assigned) = try withLock(context) {
+            try prepareStart(branch, from: requestedBase, in: context, slot: requestedSlot)
+        }
+        let result = try finishSetup(assigned, in: context)
+        return SlotStartResult(action: action, slot: result.slot, warnings: result.warnings)
+    }
 
+    private func prepareStart(
+        _ branch: String,
+        from requestedBase: String?,
+        in context: RepositoryContext,
+        slot requestedSlot: String?
+    ) throws -> (SlotStartAction, AssignedSlot) {
         var state = try loadState(context)
         let poolSlots = try rawWorktrees(in: context).compactMap { raw -> (name: String, raw: RawWorktree)? in
             slotName(for: URL(fileURLWithPath: raw.path), context: context).map { ($0, raw) }
@@ -84,13 +96,10 @@ extension TreepoolManager {
                     )
                 }
             }
+            let setup = try SlotSetup(slot: active.name, context: context)
             state.slots[active.name, default: SlotState()].lastUsed = Date()
             try saveState(state, context)
-            return SlotStartResult(
-                action: .resumed,
-                slot: try makeInfo(raw: active.raw, context: context, state: state),
-                warnings: []
-            )
+            return (.resumed, AssignedSlot(path: active.raw.path, branch: branch, setup: setup, warnings: []))
         }
 
         let location = locateBranch(branch, context: context)
@@ -102,6 +111,7 @@ extension TreepoolManager {
             targetRef = try resolveRef(startBase(requestedBase, context: context), in: context)
         }
         let assigned = try assignIdleSlot(
+            to: branch,
             in: context,
             state: state,
             requestedSlot: requestedSlot,
@@ -110,14 +120,10 @@ extension TreepoolManager {
             if let location {
                 try switchExistingBranch(branch, at: location, slotURL: slotURL)
             } else {
-                try git(["switch", "-c", branch, targetRef], at: slotURL)
+                try createAndSwitch(to: branch, from: targetRef, at: slotURL)
             }
         }
-        return SlotStartResult(
-            action: location == nil ? .created : .switched,
-            slot: assigned.info,
-            warnings: assigned.warnings
-        )
+        return (location == nil ? .created : .switched, assigned)
     }
 
     public func release(
@@ -151,6 +157,8 @@ extension TreepoolManager {
         guard let name = slotName(for: slotURL, context: context) else {
             throw TreepoolError.unsafe("\(slot.path) is not a managed pool slot.")
         }
+        // Held until the release completes, so setup cannot be running in this slot.
+        let setup = try SlotSetup(slot: name, context: context)
         guard !hasUnfinishedOperation(at: slotURL) else {
             throw TreepoolError.unsafe(
                 "Refusing to release \(name): finish or abort its rebase, merge, cherry-pick, revert, or bisect first."
@@ -180,8 +188,9 @@ extension TreepoolManager {
         try git(["switch", "--detach"], at: slotURL)
         state = try loadState(context)
         let released = Date()
-        state.slots[name, default: SlotState()].lastUsed = released
+        state.slots[name] = SlotState(lastUsed: released, idleHead: current.head)
         try saveState(state, context)
+        try setup.clear()
         return WorktreeInfo(
             name: name,
             path: current.path,
@@ -224,8 +233,11 @@ private enum BranchLocation {
     }
 }
 
+/// A slot holding its branch, with setup still reserved and possibly unfinished.
 private struct AssignedSlot {
-    let info: WorktreeInfo
+    let path: String
+    let branch: String
+    let setup: SlotSetup
     let warnings: [String]
 }
 
@@ -249,7 +261,14 @@ extension TreepoolManager {
         try git(["restore", "--worktree", "--", "."], at: directory)
     }
 
+    private func withLock<Result>(_ context: RepositoryContext, _ body: () throws -> Result) throws -> Result {
+        let lock = try acquireLock(context)
+        defer { lock.unlock() }
+        return try body()
+    }
+
     private func assignIdleSlot(
+        to branch: String,
         in context: RepositoryContext,
         state initialState: RuntimeState? = nil,
         requestedSlot: String?,
@@ -257,26 +276,55 @@ extension TreepoolManager {
         checkout: (URL) throws -> Void
     ) throws -> AssignedSlot {
         var state = try initialState ?? loadState(context)
-        let slot = try selectIdleSlot(
+        let (slot, warnings) = try selectIdleSlot(
             context,
             state,
             requestedSlot: requestedSlot,
             fingerprintRef: fingerprintRef
         )
-        let slotURL = URL(fileURLWithPath: slot.path)
-        try checkout(slotURL)
-        let warnings = try copyConfiguredFiles(
-            from: context.mainRoot,
-            to: slotURL,
-            patterns: context.config.copyPatterns
-        )
-        state.slots[slot.name, default: SlotState()].lastUsed = Date()
+        let setup = try SlotSetup(slot: slot.name, context: context)
+        // Recorded before checkout so an interruption at any later point is resumed by 'twt start'.
+        try setup.save(.init(branch: branch, stage: .copy))
+        do {
+            try checkout(URL(fileURLWithPath: slot.path))
+        } catch {
+            try? setup.clear()
+            throw error
+        }
+        state.slots[slot.name] = SlotState(lastUsed: Date())
         try saveState(state, context)
-        try runHooks(context.config.hooks.postAssign, name: "postAssign", at: slotURL)
-        return AssignedSlot(
-            info: try info(forPath: slot.path, context: context, state: state),
+        return AssignedSlot(path: slot.path, branch: branch, setup: setup, warnings: warnings)
+    }
+
+    /// Runs outside the repository lock: hooks can take minutes, and the slot reservation already protects them.
+    private func finishSetup(_ assigned: AssignedSlot, in context: RepositoryContext) throws -> SlotAssignmentResult {
+        defer { assigned.setup.unlock() }
+        let slotURL = URL(fileURLWithPath: assigned.path)
+        var warnings = assigned.warnings
+        if var record = try assigned.setup.pending(for: assigned.branch) {
+            if record.stage == .copy {
+                warnings += try copyConfiguredFiles(
+                    from: context.mainRoot,
+                    to: slotURL,
+                    patterns: context.config.copyPatterns
+                )
+                // A retry must not overwrite files edited after a successful copy.
+                record.stage = .hooks
+                try assigned.setup.save(record)
+            }
+            try runHooks(context.config.hooks.postAssign, name: "postAssign", at: slotURL)
+            try assigned.setup.clear()
+        }
+        assigned.setup.unlock()
+        return SlotAssignmentResult(
+            slot: try info(forPath: assigned.path, context: context, state: loadState(context)),
             warnings: warnings
         )
+    }
+
+    /// Never tracks the base: 'git pull' on a task branch should not merge from its starting point.
+    private func createAndSwitch(to branch: String, from base: String, at slotURL: URL) throws {
+        try git(["switch", "--no-track", "-c", branch, base], at: slotURL)
     }
 
     private func switchExistingBranch(

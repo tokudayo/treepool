@@ -111,7 +111,7 @@ public struct WorktreeInfo: Codable, Sendable, Identifiable {
     public let head: String
     public let detached: Bool
     public let clean: Bool
-    /// A rebase, merge, cherry-pick, revert, or bisect is unfinished in this worktree.
+    /// A rebase, merge, cherry-pick, revert, or bisect is unfinished in this worktree, or its slot setup is running.
     public let busy: Bool
     public let lastUsed: Date?
     public let isPoolSlot: Bool
@@ -150,6 +150,8 @@ struct RuntimeState: Codable {
 
 struct SlotState: Codable {
     var lastUsed: Date?
+    /// Where Treepool last left the idle slot. Commits beyond it were made by someone else.
+    var idleHead: String?
 }
 
 public struct RepositoryContext: Sendable {
@@ -173,6 +175,8 @@ public enum TreepoolError: Error, CustomStringConvertible, Sendable {
     case unsafe(String)
     case git(String)
     case locked
+    case slotSettingUp(String)
+    case strandedCommits([String])
 
     public var description: String {
         switch self {
@@ -186,16 +190,19 @@ public enum TreepoolError: Error, CustomStringConvertible, Sendable {
         case .unsafe(let message): return message
         case .git(let message): return "Git failed: \(message)"
         case .locked: return "Another Treepool operation is already running for this repository."
+        case .slotSettingUp(let name): return "Setup is still running in \(name)."
+        case .strandedCommits(let names):
+            return "No pool slot can be reused. Commits that are not on any branch would be lost in: \(names.joined(separator: ", "))."
         }
     }
 
     public var exitCode: Int32 {
         switch self {
         case .notRepository, .missingConfig, .invalidConfig, .alreadyConfigured: return 3
-        case .noAvailableSlot, .noMatch, .ambiguous: return 4
+        case .noAvailableSlot, .strandedCommits, .noMatch, .ambiguous: return 4
         case .unsafe: return 5
         case .git: return 6
-        case .locked: return 8
+        case .locked, .slotSettingUp: return 8
         }
     }
 
@@ -205,12 +212,12 @@ public enum TreepoolError: Error, CustomStringConvertible, Sendable {
         case .missingConfig: return "missing_config"
         case .invalidConfig: return "invalid_config"
         case .alreadyConfigured: return "already_configured"
-        case .noAvailableSlot: return "no_available_slot"
+        case .noAvailableSlot, .strandedCommits: return "no_available_slot"
         case .noMatch: return "no_match"
         case .ambiguous: return "ambiguous_match"
         case .unsafe: return "unsafe"
         case .git: return "git_failure"
-        case .locked: return "locked"
+        case .locked, .slotSettingUp: return "locked"
         }
     }
 
@@ -228,6 +235,10 @@ public enum TreepoolError: Error, CustomStringConvertible, Sendable {
             return "Preview recovery with 'twt repair --dry-run'."
         case .git(let message) where message.contains("does not exist"):
             return "Treepool does not fetch; run 'git fetch' if the ref exists remotely."
+        case .strandedCommits:
+            return "In that slot, run 'git switch -c BRANCH' to keep the commits or 'git switch --detach BASE' to discard them."
+        case .slotSettingUp:
+            return "Wait for its postAssign hooks to finish, then retry."
         case .locked:
             return "Wait for the other Treepool operation to finish, then retry."
         default:
