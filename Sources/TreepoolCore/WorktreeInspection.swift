@@ -1,11 +1,12 @@
 import Foundation
 
 struct GitMetadata {
+    let worktreeRoot: URL
     let mainRoot: URL
     let commonGitDirectory: URL
 }
 
-struct RawWorktree {
+struct RawWorktree: Sendable {
     var path = ""
     var head = ""
     var branch: String?
@@ -15,8 +16,8 @@ struct RawWorktree {
 extension TreepoolManager {
     public func list(in context: RepositoryContext) throws -> [WorktreeInfo] {
         let state = try loadState(context)
-        return try rawWorktrees(in: context).map { raw in
-            try makeInfo(raw: raw, context: context, state: state)
+        return try concurrentMap(rawWorktrees(in: context)) { raw in
+            try self.makeInfo(raw: raw, context: context, state: state)
         }.sorted {
             if $0.path == context.mainRoot.path { return true }
             if $1.path == context.mainRoot.path { return false }
@@ -25,29 +26,41 @@ extension TreepoolManager {
     }
 
     func gitMetadata(at directory: URL) throws -> GitMetadata {
-        let inside = try ProcessRunner.run(
-            "git", ["rev-parse", "--is-inside-work-tree"],
-            directory: directory,
-            allowFailure: true
-        )
-        guard inside.status == 0, inside.stdout == "true" else {
-            throw TreepoolError.notRepository
+        let results = try concurrentMap([
+            ["rev-parse", "--is-inside-work-tree", "--path-format=absolute", "--git-common-dir", "--show-toplevel"],
+            ["worktree", "list", "--porcelain"],
+        ]) { arguments in
+            try ProcessRunner.run("git", arguments, directory: directory, allowFailure: true)
         }
-        let common = try gitOutput(
-            ["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            at: directory
-        )
-        let porcelain = try gitOutput(["worktree", "list", "--porcelain"], at: directory)
-        guard let first = porcelain.split(separator: "\n").first,
+        let paths = results[0].stdout.components(separatedBy: "\n")
+        guard results.allSatisfy({ $0.status == 0 }), paths.count == 3, paths[0] == "true",
+              let first = results[1].stdout.split(separator: "\n").first,
               first.hasPrefix("worktree ") else {
             throw TreepoolError.notRepository
         }
         return GitMetadata(
+            worktreeRoot: URL(fileURLWithPath: paths[2]).standardizedFileURL,
             mainRoot: URL(
                 fileURLWithPath: String(first.dropFirst("worktree ".count))
             ).standardizedFileURL,
-            commonGitDirectory: URL(fileURLWithPath: common).standardizedFileURL
+            commonGitDirectory: URL(fileURLWithPath: paths[1]).standardizedFileURL
         )
+    }
+
+    /// Git reports a worktree as detached during a rebase or bisect, so detached alone does not mean idle.
+    func hasUnfinishedOperation(at worktree: URL) -> Bool {
+        let dotGit = worktree.appendingPathComponent(".git")
+        var gitDirectory = dotGit
+        if let link = try? String(contentsOf: dotGit, encoding: .utf8), link.hasPrefix("gitdir: ") {
+            let path = link.dropFirst("gitdir: ".count).trimmingCharacters(in: .newlines)
+            gitDirectory = path.hasPrefix("/")
+                ? URL(fileURLWithPath: path)
+                : worktree.appendingPathComponent(path)
+        }
+        return [
+            "rebase-merge", "rebase-apply", "sequencer", "MERGE_HEAD",
+            "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG",
+        ].contains { fileManager.fileExists(atPath: gitDirectory.appendingPathComponent($0).path) }
     }
 
     func detectBaseBranch(at root: URL) -> String {
@@ -106,6 +119,7 @@ extension TreepoolManager {
             head: raw.head,
             detached: raw.detached,
             clean: exists ? try gitStatusClean(at: url) : false,
+            busy: hasUnfinishedOperation(at: url),
             lastUsed: state.slots[name]?.lastUsed,
             isPoolSlot: slotName(for: url, context: context) != nil,
             exists: exists
@@ -137,39 +151,41 @@ extension TreepoolManager {
         requestedSlot: String? = nil,
         fingerprintRef: String? = nil
     ) throws -> WorktreeInfo {
-        let slots = try rawWorktrees(in: context).compactMap { raw -> WorktreeInfo? in
-            guard slotName(for: URL(fileURLWithPath: raw.path), context: context) != nil else {
-                return nil
-            }
-            return try makeInfo(raw: raw, context: context, state: state)
+        let slots = try rawWorktrees(in: context).compactMap { raw -> (name: String, raw: RawWorktree)? in
+            slotName(for: URL(fileURLWithPath: raw.path), context: context).map { ($0, raw) }
         }
         if let requestedSlot {
-            let slot = try resolve(requestedSlot, from: slots)
-            guard slot.exists, slot.detached, slot.clean else {
+            let requested = try resolve(requestedSlot, from: slots) { ($0.name, $0.raw.branch, $0.raw.path) }
+            let slot = try makeInfo(raw: requested.raw, context: context, state: state)
+            guard slot.exists, slot.detached, slot.clean, !slot.busy else {
                 throw TreepoolError.unsafe("Requested slot \(slot.name) is not clean and detached.")
             }
             return slot
         }
-        let idleSlots = slots.filter { $0.detached && $0.clean }
-        guard !idleSlots.isEmpty else {
-            throw TreepoolError.noAvailableSlot
+        let detached = slots.filter(\.raw.detached).enumerated().sorted {
+            let left = state.slots[$0.element.name]?.lastUsed ?? .distantPast
+            let right = state.slots[$1.element.name]?.lastUsed ?? .distantPast
+            return left == right ? $0.offset < $1.offset : left < right
+        }.map(\.element.raw)
+
+        if let fingerprint = try normalizedFingerprint(context.config.fingerprint), let fingerprintRef {
+            let idleSlots = try concurrentMap(detached) { raw in
+                try self.makeInfo(raw: raw, context: context, state: state)
+            }.filter { $0.clean && !$0.busy }
+            guard let oldest = idleSlots.first else { throw TreepoolError.noAvailableSlot }
+            return try selectFingerprintSlot(
+                from: idleSlots,
+                targetRef: fingerprintRef,
+                fingerprint: fingerprint,
+                context: context
+            ) ?? oldest
         }
-        if let fingerprint = try normalizedFingerprint(context.config.fingerprint),
-           let fingerprintRef,
-           let slot = try selectFingerprintSlot(
-               from: idleSlots,
-               targetRef: fingerprintRef,
-               fingerprint: fingerprint,
-               context: context
-           ) {
-            return slot
+        // The oldest slot is usually clean, so inspect one at a time instead of scanning the pool.
+        for raw in detached {
+            let slot = try makeInfo(raw: raw, context: context, state: state)
+            if slot.clean, !slot.busy { return slot }
         }
-        guard let slot = idleSlots.min(by: {
-            ($0.lastUsed ?? .distantPast) < ($1.lastUsed ?? .distantPast)
-        }) else {
-            throw TreepoolError.noAvailableSlot
-        }
-        return slot
+        throw TreepoolError.noAvailableSlot
     }
 
     private func selectFingerprintSlot(
@@ -182,14 +198,14 @@ extension TreepoolManager {
             ref: targetRef, path: fingerprint, context: context
         ) else { return nil }
 
-        let ranked = slots.map { slot in
-            let hash = fingerprintHash(ref: slot.head, path: fingerprint, context: context)
+        let ranked = try concurrentMap(slots) { slot in
+            let hash = self.fingerprintHash(ref: slot.head, path: fingerprint, context: context)
             return (
                 slot: slot,
                 exact: hash == targetHash,
                 changes: hash == targetHash
                     ? 0
-                    : fingerprintChangeCount(
+                    : self.fingerprintChangeCount(
                         from: slot.head,
                         to: targetRef,
                         path: fingerprint,
@@ -236,10 +252,6 @@ extension TreepoolManager {
               let deletions = Int(fields[1]) else { return .max }
         let (changes, overflow) = additions.addingReportingOverflow(deletions)
         return overflow ? .max : changes
-    }
-
-    func resolve(_ query: String, from items: [WorktreeInfo]) throws -> WorktreeInfo {
-        try resolve(query, from: items) { ($0.name, $0.branch, $0.path) }
     }
 
     func resolve<Item>(

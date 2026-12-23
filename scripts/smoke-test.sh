@@ -56,6 +56,12 @@ set -e
 test "$STATUS" -eq 3
 grep -q '"code" : "already_configured"' "$STAGE/error.json"
 
+# Git exports GIT_DIR to hooks; it must not redirect a release to the primary checkout.
+"$TWT" start smoke/env --from main --json >/dev/null
+GIT_DIR="$REPO/.git" "$TWT" release smoke/env --json | grep '"detached" : true' >/dev/null
+test "$(git symbolic-ref --short HEAD)" = main
+"$TWT" list --json | grep '"busy" : false' >/dev/null
+
 INSTALL="$STAGE/install"
 mkdir -p "$INSTALL/bin" "$INSTALL/zsh" "$INSTALL/bash" "$INSTALL/fish"
 install -m 0755 "$TWT" "$INSTALL/bin/twt"

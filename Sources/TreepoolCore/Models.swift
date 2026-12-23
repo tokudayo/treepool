@@ -111,6 +111,8 @@ public struct WorktreeInfo: Codable, Sendable, Identifiable {
     public let head: String
     public let detached: Bool
     public let clean: Bool
+    /// A rebase, merge, cherry-pick, revert, or bisect is unfinished in this worktree.
+    public let busy: Bool
     public let lastUsed: Date?
     public let isPoolSlot: Bool
     public let exists: Bool

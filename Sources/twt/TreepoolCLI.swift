@@ -84,14 +84,7 @@ enum CLI {
             try body()
         } catch let error as TreepoolError {
             if json {
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-                let envelope = JSONErrorEnvelope(
-                    command: command,
-                    error: .init(code: error.code, message: error.description)
-                )
-                let data = (try? encoder.encode(envelope)) ?? Data()
-                FileHandle.standardError.write(data + Data("\n".utf8))
+                writeJSONError(code: error.code, message: error.description, command: command)
             } else {
                 FileHandle.standardError.write(Data("twt: \(error.description)\n".utf8))
                 if let suggestion = error.suggestion {
@@ -99,7 +92,18 @@ enum CLI {
                 }
             }
             throw ExitCode(error.exitCode)
+        } catch where json && !(error is ExitCode) {
+            writeJSONError(code: "internal_error", message: error.localizedDescription, command: command)
+            throw ExitCode.failure
         }
+    }
+
+    private static func writeJSONError(code: String, message: String, command: String) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let envelope = JSONErrorEnvelope(command: command, error: .init(code: code, message: message))
+        let data = (try? encoder.encode(envelope)) ?? Data()
+        FileHandle.standardError.write(data + Data("\n".utf8))
     }
 
     static func printSlot(_ slot: WorktreeInfo, warnings: [String] = []) {
@@ -119,7 +123,7 @@ enum CLI {
                 + pad("BRANCH", to: branchWidth) + "  STATE     PATH"
         )
         for item in items {
-            let state = item.clean ? (item.detached ? "idle" : "active") : "dirty"
+            let state = item.busy ? "busy" : item.clean ? (item.detached ? "idle" : "active") : "dirty"
             print(
                 pad(item.name, to: nameWidth) + "  "
                     + pad(item.branch ?? "(detached)", to: branchWidth) + "  "

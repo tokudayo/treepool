@@ -45,13 +45,13 @@ extension TreepoolManager {
     ) throws -> SlotAssignmentResult {
         let lock = try acquireLock(context)
         defer { _ = lock }
-        let branchRef = try existingBranchRef(branch, context: context)
+        let location = try existingBranch(branch, context: context)
         let slot = try assignIdleSlot(
             in: context,
             requestedSlot: requestedSlot,
-            fingerprintRef: branchRef
+            fingerprintRef: location.ref
         ) { slotURL in
-            try switchExistingBranch(branch, in: context, at: slotURL)
+            try switchExistingBranch(branch, at: location, slotURL: slotURL)
         }
         return SlotAssignmentResult(slot: slot.info, warnings: slot.warnings)
     }
@@ -68,13 +68,17 @@ extension TreepoolManager {
         defer { _ = lock }
 
         var state = try loadState(context)
-        let poolSlots = try list(in: context).filter(\.isPoolSlot)
+        let poolSlots = try rawWorktrees(in: context).compactMap { raw -> (name: String, raw: RawWorktree)? in
+            slotName(for: URL(fileURLWithPath: raw.path), context: context).map { ($0, raw) }
+        }
         if let active = poolSlots.first(where: {
-            $0.branch == branch && $0.exists && !$0.detached
+            $0.raw.branch == branch && fileManager.fileExists(atPath: $0.raw.path)
         }) {
             if let requestedSlot {
-                let requested = try resolve(requestedSlot, from: poolSlots)
-                guard requested.path == active.path else {
+                let requested = try resolve(requestedSlot, from: poolSlots) {
+                    ($0.name, $0.raw.branch, $0.raw.path)
+                }
+                guard requested.raw.path == active.raw.path else {
                     throw TreepoolError.unsafe(
                         "Branch '\(branch)' is already active in \(active.name), not \(requested.name)."
                     )
@@ -84,19 +88,18 @@ extension TreepoolManager {
             try saveState(state, context)
             return SlotStartResult(
                 action: .resumed,
-                slot: try info(forPath: active.path, context: context, state: state),
+                slot: try makeInfo(raw: active.raw, context: context, state: state),
                 warnings: []
             )
         }
 
-        var action = SlotStartAction.switched
+        let location = locateBranch(branch, context: context)
         let targetRef: String
-        if branchExists(branch, context: context) {
-            targetRef = try existingBranchRef(branch, context: context)
+        if let location {
+            targetRef = location.ref
         } else {
             try validateNewBranchName(branch, context)
             targetRef = try resolveRef(startBase(requestedBase, context: context), in: context)
-            action = .created
         }
         let assigned = try assignIdleSlot(
             in: context,
@@ -104,13 +107,17 @@ extension TreepoolManager {
             requestedSlot: requestedSlot,
             fingerprintRef: targetRef
         ) { slotURL in
-            if action == .switched {
-                try switchExistingBranch(branch, in: context, at: slotURL)
+            if let location {
+                try switchExistingBranch(branch, at: location, slotURL: slotURL)
             } else {
                 try git(["switch", "-c", branch, targetRef], at: slotURL)
             }
         }
-        return SlotStartResult(action: action, slot: assigned.info, warnings: assigned.warnings)
+        return SlotStartResult(
+            action: location == nil ? .created : .switched,
+            slot: assigned.info,
+            warnings: assigned.warnings
+        )
     }
 
     public func release(
@@ -144,6 +151,11 @@ extension TreepoolManager {
         guard let name = slotName(for: slotURL, context: context) else {
             throw TreepoolError.unsafe("\(slot.path) is not a managed pool slot.")
         }
+        guard !hasUnfinishedOperation(at: slotURL) else {
+            throw TreepoolError.unsafe(
+                "Refusing to release \(name): finish or abort its rebase, merge, cherry-pick, revert, or bisect first."
+            )
+        }
         guard !slot.detached else {
             throw TreepoolError.unsafe("\(name) is already idle.")
         }
@@ -151,9 +163,12 @@ extension TreepoolManager {
             throw TreepoolError.unsafe("\(name) is missing from disk.")
         }
         try runHooks(context.config.hooks.preRelease, name: "preRelease", at: slotURL)
-        let afterHooks = try info(forPath: slot.path, context: context, state: state)
-        var clean = afterHooks.clean
-        if force, afterHooks.exists, !clean {
+        // Hooks may move HEAD; without them the locked snapshot is still current.
+        let current = context.config.hooks.preRelease.isEmpty
+            ? slot
+            : try rawWorktree(atPath: slot.path, in: context)
+        var clean = try gitStatusClean(at: slotURL)
+        if force, !clean {
             try discardUnstagedChanges(at: slotURL, slotName: name)
             clean = try gitStatusClean(at: slotURL)
         }
@@ -164,9 +179,21 @@ extension TreepoolManager {
         }
         try git(["switch", "--detach"], at: slotURL)
         state = try loadState(context)
-        state.slots[name, default: SlotState()].lastUsed = Date()
+        let released = Date()
+        state.slots[name, default: SlotState()].lastUsed = released
         try saveState(state, context)
-        return try info(forPath: slot.path, context: context, state: state)
+        return WorktreeInfo(
+            name: name,
+            path: current.path,
+            branch: nil,
+            head: current.head,
+            detached: true,
+            clean: true,
+            busy: false,
+            lastUsed: released,
+            isPoolSlot: true,
+            exists: true
+        )
     }
 
     /// Releases the managed pool slot containing `directory`.
@@ -177,17 +204,23 @@ extension TreepoolManager {
     ) throws -> WorktreeInfo {
         let metadata = try gitMetadata(at: directory)
         guard metadata.mainRoot == context.mainRoot else { throw TreepoolError.notRepository }
-        let root = URL(fileURLWithPath: try gitOutput(
-            ["rev-parse", "--show-toplevel"],
-            at: directory
-        )).standardizedFileURL
-        let current = try info(forPath: root.path, context: context, state: loadState(context))
-        guard current.isPoolSlot else {
+        guard slotName(for: metadata.worktreeRoot, context: context) != nil else {
             throw TreepoolError.unsafe(
                 "The current directory is not a managed pool slot. Pass a branch, slot, or path to release a slot."
             )
         }
-        return try release(current.path, in: context, force: force)
+        return try release(metadata.worktreeRoot.path, in: context, force: force)
+    }
+}
+
+private enum BranchLocation {
+    case local(String)
+    case remote(String)
+
+    var ref: String {
+        switch self {
+        case .local(let ref), .remote(let ref): ref
+        }
     }
 }
 
@@ -248,35 +281,30 @@ extension TreepoolManager {
 
     private func switchExistingBranch(
         _ branch: String,
-        in context: RepositoryContext,
-        at slotURL: URL
+        at location: BranchLocation,
+        slotURL: URL
     ) throws {
-        if refExists("refs/heads/\(branch)", context: context) {
+        switch location {
+        case .local:
             try git(["switch", branch], at: slotURL)
-        } else if refExists("refs/remotes/\(context.config.remote)/\(branch)", context: context) {
-            try git(
-                ["switch", "--track", "-c", branch, "\(context.config.remote)/\(branch)"],
-                at: slotURL
-            )
-        } else {
+        case .remote(let ref):
+            try git(["switch", "--track", "-c", branch, ref], at: slotURL)
+        }
+    }
+
+    private func locateBranch(_ branch: String, context: RepositoryContext) -> BranchLocation? {
+        if refExists("refs/heads/\(branch)", context: context) { return .local(branch) }
+        let remote = "\(context.config.remote)/\(branch)"
+        return refExists("refs/remotes/\(remote)", context: context) ? .remote(remote) : nil
+    }
+
+    private func existingBranch(_ branch: String, context: RepositoryContext) throws -> BranchLocation {
+        guard let location = locateBranch(branch, context: context) else {
             throw TreepoolError.git(
                 "branch '\(branch)' does not exist locally or on \(context.config.remote)"
             )
         }
-    }
-
-    private func branchExists(_ branch: String, context: RepositoryContext) -> Bool {
-        refExists("refs/heads/\(branch)", context: context)
-            || refExists("refs/remotes/\(context.config.remote)/\(branch)", context: context)
-    }
-
-    private func existingBranchRef(_ branch: String, context: RepositoryContext) throws -> String {
-        if refExists("refs/heads/\(branch)", context: context) { return branch }
-        let remote = "\(context.config.remote)/\(branch)"
-        if refExists("refs/remotes/\(remote)", context: context) { return remote }
-        throw TreepoolError.git(
-            "branch '\(branch)' does not exist locally or on \(context.config.remote)"
-        )
+        return location
     }
 
     private func startBase(_ requestedBase: String?, context: RepositoryContext) throws -> String {

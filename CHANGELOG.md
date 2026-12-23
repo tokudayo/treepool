@@ -4,9 +4,22 @@ All notable changes to Treepool are documented here.
 
 ## Unreleased
 
+### Changed
+
+- Speed up `twt start`, `twt new`, `twt switch`, `twt release`, and `twt list` by removing repeated Git calls, checking only the slots each command needs, and inspecting worktrees in parallel.
+- Skip directories that cannot match `copyPatterns`, so a pattern such as `.env` no longer walks `node_modules`.
+- Resume a branch with `twt start` even when an unrelated worktree cannot be read.
+- Show slots with an unfinished rebase, merge, cherry-pick, revert, or bisect as `busy` in `twt list`, and add a `busy` field to its JSON output.
+
 ### Removed
 
 - Remove the macOS menu-bar app, its DMG release artifact, and `TREEPOOL_APP_DIR`; Treepool is now CLI-only. `twt uninstall` no longer removes `Treepool.app`, so delete an existing copy from `/Applications` manually.
+
+### Fixed
+
+- Ignore inherited repository variables such as `GIT_DIR`, so running `twt` from a Git hook cannot detach the primary checkout instead of the slot.
+- Never assign a slot with an unfinished Git operation, and refuse to release one before hooks run or `--force` discards anything.
+- Report unexpected failures as JSON when `--json` is used.
 
 ## 0.2.3 - 2026-12-07
 

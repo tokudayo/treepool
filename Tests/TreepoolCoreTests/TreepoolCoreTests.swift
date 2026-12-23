@@ -41,6 +41,50 @@ struct TreepoolCoreTests {
     }
 
     @Test
+    func resumeIgnoresUnreadableUnrelatedWorktrees() throws {
+        let fixture = try Fixture(); defer { fixture.cleanup() }
+        let context = try fixture.manager.initialize(at: fixture.repository, slotCount: 1)
+        _ = try fixture.manager.createBranch("feature/resume", from: "main", in: context)
+        try Data("unreadable index".utf8).write(to: context.commonGitDirectory.appendingPathComponent("index"))
+
+        #expect(throws: TreepoolError.self) { try fixture.manager.list(in: context) }
+        #expect(try fixture.manager.startBranch("feature/resume", in: context).action == .resumed)
+    }
+
+    @Test
+    func slotsWithUnfinishedOperationsAreNeitherAssignedNorReleased() throws {
+        let fixture = try Fixture(); defer { fixture.cleanup() }
+        try fixture.commitFile("README.md", contents: "second\n", message: "second")
+        let context = try fixture.manager.initialize(at: fixture.repository, slotCount: 1)
+        let active = try fixture.manager.createBranch("feature/bisect", from: "main", in: context)
+        let slot = URL(fileURLWithPath: active.path)
+        #expect(try fixture.run("git", ["bisect", "start"], at: slot).status == 0)
+        #expect(try fixture.run("git", ["checkout", "--detach"], at: slot).status == 0)
+
+        let listed = try #require(try fixture.manager.list(in: context).first(where: \.isPoolSlot))
+        #expect(listed.detached && listed.clean && listed.busy)
+        #expect(throws: TreepoolError.self) { try fixture.manager.startBranch("feature/next", from: "main", in: context) }
+        #expect(throws: TreepoolError.self) {
+            try fixture.manager.startBranch("feature/next", from: "main", in: context, slot: active.name)
+        }
+        #expect(try fixture.run("git", ["rev-parse", "--verify", "refs/heads/feature/next"], at: slot).status != 0)
+    }
+
+    @Test
+    func forceReleaseKeepsChangesWhenAnOperationIsUnfinished() throws {
+        let fixture = try Fixture(); defer { fixture.cleanup() }
+        let context = try fixture.manager.initialize(at: fixture.repository, slotCount: 1)
+        let active = try fixture.manager.createBranch("feature/bisect", from: "main", in: context)
+        let slot = URL(fileURLWithPath: active.path)
+        #expect(try fixture.run("git", ["bisect", "start"], at: slot).status == 0)
+        let readme = slot.appendingPathComponent("README.md")
+        try Data("keep\n".utf8).write(to: readme)
+
+        #expect(throws: TreepoolError.self) { try fixture.manager.release(active.name, in: context, force: true) }
+        #expect(try String(contentsOf: readme, encoding: .utf8) == "keep\n")
+    }
+
+    @Test
     func startCreatesResumesAndSwitchesWithoutCallerBranchLookup() throws {
         let fixture = try Fixture(); defer { fixture.cleanup() }
         let context = try fixture.manager.initialize(at: fixture.repository, slotCount: 1)
@@ -574,6 +618,29 @@ struct TreepoolCoreTests {
         let attributes = try FileManager.default.attributesOfItem(atPath: destination.appendingPathComponent("tool.sh").path)
         #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o755)
         #expect(try FileManager.default.destinationOfSymbolicLink(atPath: destination.appendingPathComponent("tool-link").path) == "tool.sh")
+    }
+
+    @Test
+    func copyPatternsStillMatchBelowPrunedDirectories() throws {
+        let fixture = try Fixture(); defer { fixture.cleanup() }
+        let files = [".env", "apps/web/.env", "apps/web/deep/.env", "config/a/local.json", "config/b/c/local.json", "node_modules/x/skip.js"]
+        for file in files {
+            let url = fixture.repository.appendingPathComponent(file)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(file.utf8).write(to: url)
+        }
+        func copied(_ patterns: [String]) throws -> Set<String> {
+            let destination = fixture.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+            _ = try fixture.manager.copyConfiguredFiles(from: fixture.repository, to: destination, patterns: patterns)
+            return Set(files.filter { FileManager.default.fileExists(atPath: destination.appendingPathComponent($0).path) })
+        }
+        #expect(try copied([".env"]) == [".env"])
+        #expect(try copied(["apps/*/.env"]) == ["apps/web/.env"])
+        #expect(try copied(["**/.env"]) == [".env", "apps/web/.env", "apps/web/deep/.env"])
+        #expect(try copied(["config/**/local.json"]) == ["config/a/local.json", "config/b/c/local.json"])
+        #expect(try copied(["config/*/local.json", ".env"]) == [".env", "config/a/local.json"])
+        #expect(try copied(["con**/local.json"]) == ["config/a/local.json", "config/b/c/local.json"])
     }
 
     @Test

@@ -121,7 +121,7 @@ run first; a failed hook stops force release too.
 | `twt start BRANCH [--from REF] [--slot SLOT]` | Resume an active pool branch, switch an existing branch, or create a new branch. For most use cases, just use this instead of thinking between `twt new` and `twt switch`.  |
 | `twt new BRANCH [--from REF] [--slot SLOT]` | Create a branch from `REF` or the configured base branch. |
 | `twt switch BRANCH [--slot SLOT]` | Assign an existing local or `origin` branch to an idle slot. |
-| `twt list` | Show branches, cleanliness, state, and paths. |
+| `twt list` | Show branches, cleanliness, state, and paths. `busy` marks an unfinished rebase, merge, cherry-pick, revert, or bisect. |
 | `twt release [QUERY] [--force]` | Detach an assigned slot while preserving its branch; `--force` discards unstaged tracked changes. |
 | `twt upgrade [--to VERSION]` | Install the latest CLI release, or a specific version, and refresh shell completions. |
 | `twt uninstall` | Remove Treepool and installed agent guidance while preserving repository state. |

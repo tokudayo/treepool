@@ -79,6 +79,10 @@ block it before any changes are discarded. Ignored files are kept. If `.twt.json
 and detaching. A failed hook stops force release too. Never alter work merely to make release
 succeed without explicit authorization. Do not bypass a Treepool operation lock.
 
+A slot with `busy: true` in `twt list --json` has an unfinished rebase, merge, cherry-pick, revert,
+or bisect. Treepool neither assigns nor releases it, even with `--force`. Finish or abort the
+operation only if it belongs to your task; otherwise leave the slot alone.
+
 When the user requests a CLI upgrade, run `twt upgrade` from any directory. It installs the
 latest release and refreshes shell completions. Use `twt upgrade --to X.Y.Z` for a specific
 release. Repository configuration, worktrees, and installed agent guidance are preserved.
