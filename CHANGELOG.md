@@ -11,6 +11,7 @@ All notable changes to Treepool are documented here.
 - Resume a branch with `twt start` even when an unrelated worktree cannot be read.
 - Show slots with an unfinished rebase, merge, cherry-pick, revert, or bisect as `busy` in `twt list`, and add a `busy` field to its JSON output.
 - Run `postAssign` hooks after freeing the repository lock, so a slow setup reserves only its own slot and other `twt` commands keep working. The slot shows as `busy` until its hooks finish.
+- Make `twt release --force` discard all uncommitted changes, including staged changes and untracked files, instead of refusing them. Ignored files are kept, and changed submodules block it before anything is discarded.
 - Create branches without upstream tracking, so `--from origin/main` no longer makes `git pull` merge from `origin/main`.
 
 ### Removed

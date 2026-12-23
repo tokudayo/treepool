@@ -106,10 +106,11 @@ twt release
 Release refuses dirty worktrees, detaches the clean slot, and preserves the
 branch. Treepool never deletes branches.
 
-Use `twt release --force` to discard unstaged tracked edits and deletions before
-releasing. Staged changes, intent-to-add files (`git add -N`), and non-ignored untracked files block force release
-before any changes are discarded. Ignored files are kept. Pre-release hooks
-run first; a failed hook stops force release too.
+Use `twt release --force` to permanently discard all uncommitted changes before
+releasing: staged and unstaged edits, deletions, and untracked files, including
+untracked nested repositories. Ignored files are kept. Pre-release hooks run
+first. A failed hook, an unfinished Git operation, or a changed submodule stops
+force release before anything is discarded.
 
 ## Commands
 
@@ -122,7 +123,7 @@ run first; a failed hook stops force release too.
 | `twt new BRANCH [--from REF] [--slot SLOT]` | Create a branch from `REF` or the configured base branch. |
 | `twt switch BRANCH [--slot SLOT]` | Assign an existing local or `origin` branch to an idle slot. |
 | `twt list` | Show branches, cleanliness, state, and paths. `busy` marks running setup or an unfinished rebase, merge, cherry-pick, revert, or bisect. |
-| `twt release [QUERY] [--force]` | Detach an assigned slot while preserving its branch; `--force` discards unstaged tracked changes. |
+| `twt release [QUERY] [--force]` | Detach an assigned slot while preserving its branch; `--force` discards all uncommitted changes, including untracked files. |
 | `twt upgrade [--to VERSION]` | Install the latest CLI release, or a specific version, and refresh shell completions. |
 | `twt uninstall` | Remove Treepool and installed agent guidance while preserving repository state. |
 
@@ -224,7 +225,7 @@ Removal preserves modified skill files unless `--force` is passed.
 
 ## Troubleshooting
 
-- Dirty slots are refused by default; commit or resolve changes, or use `twt release --force` to discard unstaged tracked changes. Staged changes and untracked files still block release.
+- Dirty slots are refused by default; commit or resolve changes, or use `twt release --force` to discard them all, including untracked files.
 - An exhausted pool is shown by `twt list`; Treepool never repurposes active slots.
 - Treepool does not fetch. Fetch missing remote refs with Git before `start`, `new`, or `switch`.
 - Run `twt repair --dry-run` for a missing configured slot.

@@ -358,36 +358,63 @@ struct TreepoolCoreTests {
         #expect(try fixture.run("git", ["rev-parse", "refs/heads/feature/force"], at: root).stdout == active.head)
     }
 
-    @Test(arguments: ["staged", "untracked", "intent-to-add", "empty-intent-to-add"])
-    func forceReleaseRefusesProtectedChangesBeforeDiscardingAnything(kind: String) throws {
+    @Test(arguments: ["staged", "staged-new", "untracked", "intent-to-add", "nested-repository"])
+    func forceReleaseDiscardsStagedAndUntrackedChanges(kind: String) throws {
         let fixture = try Fixture(); defer { fixture.cleanup() }
         let context = try fixture.manager.initialize(at: fixture.repository, slotCount: 1)
-        let active = try fixture.manager.createBranch("feature/protected", from: "main", in: context)
+        let active = try fixture.manager.createBranch("feature/discard", from: "main", in: context)
         let root = URL(fileURLWithPath: active.path)
-        let newContents = kind == "empty-intent-to-add" ? "" : "untracked\n"
+        let readme = root.appendingPathComponent("README.md")
+        let added = root.appendingPathComponent("new/file.txt")
         if kind == "staged" {
-            try Data("staged\n".utf8).write(to: root.appendingPathComponent("README.md"))
+            try Data("staged\n".utf8).write(to: readme)
             try fixture.run("git", ["add", "README.md"], at: root)
         } else {
-            try Data(newContents.utf8).write(to: root.appendingPathComponent("new.txt"))
-            if kind == "intent-to-add" || kind == "empty-intent-to-add" {
-                #expect(try fixture.run("git", ["add", "-N", "new.txt"], at: root).status == 0)
+            let directory = added.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data("new\n".utf8).write(to: added)
+            switch kind {
+            case "staged-new": try fixture.run("git", ["add", "new/file.txt"], at: root)
+            case "intent-to-add": try fixture.run("git", ["add", "-N", "new/file.txt"], at: root)
+            case "nested-repository": try fixture.run("git", ["init"], at: directory)
+            default: break
             }
         }
-        try Data("unstaged\n".utf8).write(to: root.appendingPathComponent("README.md"))
-        let before = try fixture.run("git", ["status", "--porcelain"], at: root).stdout
+        try Data("unstaged\n".utf8).write(to: readme)
+
+        #expect(throws: TreepoolError.self) { try fixture.manager.release(active.name, in: context) }
+        #expect(try String(contentsOf: readme, encoding: .utf8) == "unstaged\n")
+
+        let released = try fixture.manager.release(active.name, in: context, force: true)
+        #expect(released.detached && released.clean)
+        #expect(try fixture.run("git", ["status", "--porcelain"], at: root).stdout.isEmpty)
+        #expect(try String(contentsOf: readme, encoding: .utf8) == "hello\n")
+        #expect(!FileManager.default.fileExists(atPath: added.path))
+        #expect(try fixture.run("git", ["rev-parse", "refs/heads/feature/discard"], at: root).stdout == active.head)
+    }
+
+    @Test
+    func forceReleaseRefusesSubmoduleChangesBeforeDiscardingAnything() throws {
+        let fixture = try Fixture(); defer { fixture.cleanup() }
+        let context = try fixture.manager.initialize(at: fixture.repository, slotCount: 1)
+        let active = try fixture.manager.createBranch("feature/submodule", from: "main", in: context)
+        let root = URL(fileURLWithPath: active.path)
+        let submodule = root.appendingPathComponent("library")
+        try fixture.run(
+            "git", ["-c", "protocol.file.allow=always", "submodule", "add", fixture.repository.path, "library"],
+            at: root
+        )
+        try fixture.run("git", ["commit", "-m", "add submodule"], at: root)
+        try Data("edited\n".utf8).write(to: submodule.appendingPathComponent("README.md"))
+        let untracked = root.appendingPathComponent("new.txt")
+        try Data("new\n".utf8).write(to: untracked)
 
         #expect(throws: TreepoolError.self) {
             try fixture.manager.release(active.name, in: context, force: true)
         }
-        #expect(try fixture.run("git", ["status", "--porcelain"], at: root).stdout == before)
-        #expect(try String(contentsOf: root.appendingPathComponent("README.md"), encoding: .utf8) == "unstaged\n")
-        #expect(try fixture.run("git", ["branch", "--show-current"], at: root).stdout == "feature/protected")
-        if kind == "staged" {
-            #expect(try fixture.run("git", ["show", ":README.md"], at: root).stdout == "staged")
-        } else {
-            #expect(try String(contentsOf: root.appendingPathComponent("new.txt"), encoding: .utf8) == newContents)
-        }
+        #expect(FileManager.default.fileExists(atPath: untracked.path))
+        #expect(try String(contentsOf: submodule.appendingPathComponent("README.md"), encoding: .utf8) == "edited\n")
+        #expect(try fixture.run("git", ["branch", "--show-current"], at: root).stdout == "feature/submodule")
     }
 
     @Test

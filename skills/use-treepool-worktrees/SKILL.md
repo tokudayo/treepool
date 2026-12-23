@@ -75,10 +75,11 @@ twt release <exact-branch-slot-or-path> --json
 ```
 
 Release refuses tracked changes or non-ignored untracked files by default, detaches the slot,
-and preserves the branch. Only when the user explicitly authorizes discarding unstaged changes,
+and preserves the branch. Only when the user explicitly authorizes discarding all uncommitted work,
 use `twt release --force --json` (with an exact query when outside the slot). Force release
-discards unstaged tracked edits and deletions; staged changes, intent-to-add files (`git add -N`), and non-ignored untracked files
-block it before any changes are discarded. Ignored files are kept. If `.twt.json` configures
+permanently discards staged and unstaged changes and untracked files, including untracked nested
+repositories, so check `git status` first. Ignored files are kept. Changed submodules block it
+before anything is discarded. If `.twt.json` configures
 `hooks.preRelease`, Treepool runs those commands before discarding changes, checking cleanliness,
 and detaching. A failed hook stops force release too. Never alter work merely to make release
 succeed without explicit authorization. Do not bypass a Treepool operation lock.

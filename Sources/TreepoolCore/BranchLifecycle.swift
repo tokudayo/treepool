@@ -177,7 +177,7 @@ extension TreepoolManager {
             : try rawWorktree(atPath: slot.path, in: context)
         var clean = try gitStatusClean(at: slotURL)
         if force, !clean {
-            try discardUnstagedChanges(at: slotURL, slotName: name)
+            try discardChanges(at: slotURL, slotName: name)
             clean = try gitStatusClean(at: slotURL)
         }
         guard clean else {
@@ -242,23 +242,22 @@ private struct AssignedSlot {
 }
 
 extension TreepoolManager {
-    private func discardUnstagedChanges(at directory: URL, slotName: String) throws {
-        let staged = try ProcessRunner.run(
-            "git", ["diff", "--cached", "--ita-visible-in-index", "--quiet", "--exit-code"],
-            directory: directory,
-            allowFailure: true
-        )
-        guard staged.status == 0 else {
+    /// Discards everything Git reports as uncommitted. Ignored files stay, as they do for a clean release.
+    private func discardChanges(at directory: URL, slotName: String) throws {
+        // 'git reset' and 'git clean' leave submodules dirty, so refuse before discarding anything else.
+        let status = try gitOutput(["status", "--porcelain=v2", "--untracked-files=no"], at: directory)
+        let changesSubmodule = status.split(separator: "\n").contains { line in
+            let fields = line.split(separator: " ", maxSplits: 3)
+            return fields.count > 2 && ["1", "2", "u"].contains(fields[0]) && fields[2].hasPrefix("S")
+        }
+        guard !changesSubmodule else {
             throw TreepoolError.unsafe(
-                "Refusing to force release \(slotName): staged or intent-to-add changes must be committed or resolved first."
+                "Refusing to force release \(slotName): commit or discard its submodule changes first."
             )
         }
-        guard try gitOutput(["ls-files", "--others", "--exclude-standard"], at: directory).isEmpty else {
-            throw TreepoolError.unsafe(
-                "Refusing to force release \(slotName): untracked files must be committed or removed first."
-            )
-        }
-        try git(["restore", "--worktree", "--", "."], at: directory)
+        try git(["reset", "--quiet", "--hard"], at: directory)
+        // The second '-f' covers untracked nested repositories, which would otherwise keep the slot dirty.
+        try git(["clean", "--quiet", "-ffd"], at: directory)
     }
 
     private func withLock<Result>(_ context: RepositoryContext, _ body: () throws -> Result) throws -> Result {

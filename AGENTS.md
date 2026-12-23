@@ -2,7 +2,7 @@
 
 - Swift 6 package; run `swift test` and `swift build -c release --product twt` before handoff.
 - Treepool is CLI-only; keep lifecycle logic and its safety guarantees in `TreepoolCore`, exposed through `twt`.
-- `twt release` must refuse dirty worktrees by default and preserve branches; explicit `--force` may discard unstaged tracked changes, but staged changes and non-ignored untracked files must block it before anything is discarded.
+- `twt release` must refuse dirty worktrees by default and preserve branches; explicit `--force` discards all uncommitted changes, including staged changes and untracked files, but must keep ignored files and commits. Failed hooks, unfinished Git operations, and submodule changes must block it before anything is discarded.
 - Agent guidance is opt-in through `twt config --codex`, `--claude-code`, `--opencode`, or `--pi`.
 - Update `skills/use-treepool-worktrees/SKILL.md` whenever commands or workflow behavior change; `Sources/twt/WorktreeSkill.swift` exposes the document embedded at build time.
 - Start a release by fast-forwarding `main` from `origin/main` and creating `release/vX.Y.Z`; never develop releases on `main`.
